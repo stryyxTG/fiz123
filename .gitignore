@@ -1,0 +1,27 @@
+# Personal credentials and local Telegram session databases
+config.local.json
+config.local.env
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+
+# Runtime files
+__pycache__/
+*.pyc
+refreshed_sessions/
+refresher/
+# Local environment
+.venv/
+.deps/
+.vscode/
+# Runtime data and logs
+logs/
+data/
+sessions/
+users/
+*.log
+*.db
+*.sqlite
+.agents/
+.codex/

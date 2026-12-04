@@ -1,0 +1,399 @@
+"""Number vault runtime. Reuses the shop's Telegram session lifecycle."""
+import asyncio
+import html
+import inspect
+import json
+import logging
+import shutil
+import sqlite3
+import tempfile
+import time
+import uuid
+import zipfile
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
+from aiogram.filters import CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile
+from . import vault_db as db
+from .vault_config import load_settings
+from .paths import DATA_DIR, RUNTIME_DIR
+from .session_flow import ShopSessionManager
+from .session_metadata import load_session_metadata, write_session_metadata
+from .proxy_store import load_global_proxy, save_global_proxy
+from .proxy_utils import parse_proxy_input, format_proxy_summary
+
+dp = Dispatcher()
+settings = None
+manager = None
+FILES = DATA_DIR / 'vault_sessions'
+cooldowns = {}
+locks = {}
+
+class Flow(StatesGroup):
+    password = State()
+    files = State()
+    phone = State()
+    code = State()
+    twofa = State()
+    proxy = State()
+    search = State()
+    broadcast = State()
+
+def esc(value):
+    return html.escape(str(value or '—'))
+
+def metadata(path):
+    return load_session_metadata(path, default_api_id=settings.api_id, default_api_hash=settings.api_hash)
+
+def admin(uid):
+    return uid in settings.admin_ids
+
+def kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c) for t,c in row] for row in rows])
+
+def home(uid):
+    rows = [[('Получить номер','take')],[('Мои номера','list:mine:0')],[('Статистика','stats')]]
+    if admin(uid): rows.append([('Админка','admin')])
+    return kb(rows)
+
+def admin_kb():
+    return kb([[('Добавить аккаунты','add')],[('Номера в хранилище','list:stock:0')],
+      [('Статистика','admin_stats')],[('Прокси','proxy')],[('Поиск номера','search')],
+      [('Пользователи с доступом','users:0')],[('Получить пароль','password')],
+      [('История выдачи','list:history:0')],[('Скан номеров','scan')],
+      [('Рассылка','broadcast')],[('Главное меню','home')]])
+
+async def screen(q, text, markup=None):
+    try:
+        await q.message.edit_text(text,reply_markup=markup or kb([[('Главное меню','home')]]),parse_mode='HTML')
+    except TelegramBadRequest as exc:
+        if 'message is not modified' not in str(exc).lower():
+            raise
+
+async def clear_flow(state):
+    data = await state.get_data()
+    folder = data.get('folder')
+    if folder:
+        target = Path(folder).resolve()
+        # Only upload folders created by this runtime may be recursively removed.
+        if target.parent == RUNTIME_DIR.resolve() and target.name.startswith('vault_upload_') and target.exists():
+            shutil.rmtree(target)
+    await state.clear()
+
+class Access(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        obj = event.message or event.callback_query
+        if not obj or not obj.from_user:
+            return
+        uid = obj.from_user.id
+        chat = obj.chat if event.message else obj.message.chat
+        if chat.type != 'private':
+            return
+        if admin(uid) or db.has_access(uid):
+            return await handler(event,data)
+        if event.callback_query:
+            await obj.answer('Сначала введите пароль в личном чате.',show_alert=True)
+            return
+        if obj.text and not obj.text.startswith('/'):
+            elapsed = time.monotonic()-cooldowns.get(uid,0)
+            if elapsed < 3:
+                return
+            cooldowns[uid] = time.monotonic()
+            if db.grant(uid,obj.from_user.username,obj.text.strip()):
+                await obj.answer('Доступ открыт.',reply_markup=home(uid))
+                return
+        await obj.answer('Для доступа введите одноразовый пароль, полученный у администратора.')
+
+@dp.message(CommandStart())
+async def start(m, state: FSMContext):
+    await clear_flow(state)
+    await manager.cleanup(m.from_user.id)
+    await m.answer('Хранилище номеров',reply_markup=home(m.from_user.id))
+
+def account_text(a):
+    return (f'<b>+{esc(a["phone"])}</b>\n'
+      f'Получатель: {esc(a.get("username"))} · <code>{esc(a["owner_id"])}</code>\n'
+      f'Выдан: {esc(a["issued_at"])}\n'
+      f'Код: {"да" if a["code_at"] else "нет"} · session: {"да" if a["session_at"] else "нет"} · '
+      f'tdata: {"да" if a["tdata_at"] else "нет"}\n'
+      f'Сессия бота завершена: {"да" if a["terminated_at"] else "нет"}')
+
+async def card(q, a):
+    rows = []
+    if not a['terminated_at']:
+        rows = [[('Получить код',f'code:{a["id"]}')], [('Session + JSON',f'session:{a["id"]}')],
+                [('Tdata',f'tdata:{a["id"]}')],[('Завершить сессию бота',f'end_ask:{a["id"]}')]]
+    rows.append([('Главное меню','home')])
+    await screen(q, account_text(a),kb(rows))
+
+def zip_accounts(accounts, path):
+    with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
+        count = 0
+        for a in accounts:
+            source = Path(a['session_path'])
+            if not source.exists(): continue
+            z.write(source,a['phone']+'.session')
+            meta = metadata(source)
+            z.writestr(a['phone']+'.json',json.dumps(meta,ensure_ascii=False,indent=2))
+            count += 1
+    if not count: raise ValueError('Нет доступных файлов сессий.')
+
+async def tdata_archive(a, folder):
+    # Same converter and current-session mode used by the shop, with a SQLite snapshot.
+    from opentele2.api import API, UseCurrentSession
+    from opentele2.tl import TelegramClient
+    meta = metadata(a['session_path'])
+    if int(meta.get('app_id') or meta.get('api_id') or settings.api_id) != 2040:
+        raise ValueError('Tdata доступна только для сессий Telegram Desktop (API 2040).')
+    snapshot = folder/'source.session'
+    def backup():
+        source, target = sqlite3.connect(a['session_path']), sqlite3.connect(snapshot)
+        try:
+            source.backup(target)
+        finally:
+            source.close(); target.close()
+    await asyncio.to_thread(backup)
+    client = TelegramClient(str(snapshot),api=API.TelegramDesktop)
+    try:
+        desktop = await client.ToTDesktop(flag=UseCurrentSession)
+        result = desktop.SaveTData(str(folder/'tdata'))
+        if inspect.isawaitable(result): await result
+    finally:
+        await client.disconnect()
+        client.session.close()
+    path = folder/'tdata.zip'
+    with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
+        for file in (folder/'tdata').rglob('*'):
+            if file.is_file(): z.write(file,file.relative_to(folder))
+    return path
+
+@dp.callback_query()
+async def callback(q, state: FSMContext):
+    await q.answer()
+    uid, action = q.from_user.id, q.data
+    # Every callback is checked independently; old shop callbacks are never routed.
+    user_actions = {'home','take','stats','list','open','code','session','tdata','end_ask','end'}
+    verb = action.split(':')[0]
+    if verb not in user_actions and not admin(uid): return
+    try:
+        if action in {'home','admin'}:
+            await clear_flow(state); await manager.cleanup(uid)
+            await screen(q,'Хранилище номеров' if action=='home' else 'Админка',home(uid) if action=='home' else admin_kb())
+        elif action == 'take':
+            a = db.allocate(uid)
+            if a: await card(q,db.get(a['id']))
+            else: await screen(q,'Свободных номеров пока нет.')
+        elif action in {'stats','admin_stats'}:
+            await screen(q,'Выдано номеров:\n'+db.stats(None if action=='admin_stats' else uid))
+        elif verb == 'list':
+            _,kind,page = action.split(':'); page=int(page)
+            if kind not in {'stock','history','mine'} or (kind!='mine' and not admin(uid)): return
+            accounts = db.listing(kind,uid); chunk=accounts[page*15:(page+1)*15]
+            rows = [[('+'+a['phone'],f'open:{a["id"]}')] for a in chunk]
+            nav=[]
+            if page: nav.append(('←',f'list:{kind}:{page-1}'))
+            if len(accounts)>(page+1)*15: nav.append(('→',f'list:{kind}:{page+1}'))
+            if nav: rows.append(nav)
+            if kind=='stock': rows.append([('Скачать все','download_all')])
+            rows.append([('Главное меню','home')])
+            await screen(q,f'Номеров: {len(accounts)}',kb(rows))
+        elif verb in {'open','code','session','tdata','end_ask','end'}:
+            a=db.get(int(action.split(':')[1]))
+            if not a or (a['owner_id']!=uid and not admin(uid)): return
+            if verb=='open': return await card(q,a)
+            if a['terminated_at']: return await screen(q,'Сессия бота уже завершена.')
+            async with locks.setdefault(a['id'],asyncio.Lock()):
+                if db.get(a['id'])['terminated_at']: return await screen(q,'Сессия бота уже завершена.')
+                if verb=='code':
+                    key=('code',uid,a['id'])
+                    if time.monotonic()-cooldowns.get(key,0)<5:
+                        return await q.message.answer('Повторный запрос кода доступен через 5 секунд.')
+                    cooldowns[key]=time.monotonic()
+                    code=await manager.fetch_code_from_session_path(a['session_path'])
+                    await q.message.answer(esc(code),parse_mode='HTML'); db.event(a['id'],'code_at')
+                elif verb in {'session','tdata'}:
+                    with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
+                        folder=Path(temp); path=folder/'accounts.zip'
+                        if verb=='session': await asyncio.to_thread(zip_accounts,[a],path)
+                        else: path=await tdata_archive(a,folder)
+                        await q.message.answer_document(FSInputFile(path))
+                    db.event(a['id'],'session_at' if verb=='session' else 'tdata_at')
+                elif verb=='end_ask':
+                    await screen(q,'Завершить сессию бота? Получение кода и скачивание файлов станут недоступны. Сохраните нужные файлы заранее.',kb([[('Завершить',f'end:{a["id"]}')],[('Назад',f'open:{a["id"]}')]]))
+                elif verb=='end':
+                    if not await manager.logout_and_delete_session_path(a['session_path']): raise ValueError('Не удалось подтвердить завершение сессии.')
+                    db.event(a['id'],'terminated_at'); await card(q,db.get(a['id']))
+        elif action=='password':
+            await screen(q,'Одноразовый пароль:\n<code>'+db.current_password()+'</code>\nПосле предоставления доступа новому пользователю пароль автоматически меняется.')
+        elif verb=='users':
+            page=int(action.split(':')[1]); users=db.users(); rows=[]
+            for u in users[page*15:(page+1)*15]:
+                rows.append([(f'@{u["username"] or "—"} · {u["user_id"]}',f'user:{u["user_id"]}')])
+            if page: rows.append([('←',f'users:{page-1}')])
+            if len(users)>(page+1)*15: rows.append([('→',f'users:{page+1}')])
+            rows.append([('Админка','admin')]); await screen(q,f'Пользователей с доступом: {len(users)}',kb(rows))
+        elif verb=='user':
+            target=int(action.split(':')[1]); await screen(q,f'ID: {target}',kb([[('Отозвать доступ',f'revoke:{target}')],[('Назад','users:0')]]))
+        elif verb=='revoke':
+            db.revoke(int(action.split(':')[1])); await screen(q,'Доступ отозван.',admin_kb())
+        elif action=='add':
+            await clear_flow(state); await manager.cleanup(uid)
+            await screen(q,'Добавить аккаунты',kb([[('По номеру + код','add_phone')],[('Session / JSON / ZIP','add_files')],[('Админка','admin')]]))
+        elif action=='add_phone':
+            await state.set_state(Flow.phone); await screen(q,'Отправьте номер телефона с кодом страны.')
+        elif action=='add_files':
+            await clear_flow(state)
+            folder=RUNTIME_DIR/('vault_upload_'+uuid.uuid4().hex); folder.mkdir()
+            await state.set_state(Flow.files); await state.update_data(folder=str(folder))
+            await screen(q,'Отправляйте .session и .json либо ZIP с парами файлов. Затем нажмите «Готово».',kb([[('Готово','files_done')],[('Админка','admin')]]))
+        elif action=='files_done':
+            data=await state.get_data()
+            if not data.get('folder'): return
+            folder=Path(data['folder']); await state.clear()
+            await screen(q,'Проверяю аккаунты…')
+            results=[]
+            try:
+                for path in folder.rglob('*.session'):
+                    try: results.append(await import_session(path))
+                    except Exception as exc: results.append(f'{path.name}: {exc}')
+            finally: shutil.rmtree(folder)
+            for offset in range(0,len(results),20): await q.message.answer('\n'.join(results[offset:offset+20])[:4000])
+            await screen(q,'Загрузка завершена.',admin_kb())
+        elif action=='download_all':
+            with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
+                path=Path(temp)/'storage.zip'; await asyncio.to_thread(zip_accounts,db.listing(),path)
+                await q.message.answer_document(FSInputFile(path))
+        elif action=='proxy':
+            await state.set_state(Flow.proxy)
+            await screen(q,'Текущий прокси: '+esc(format_proxy_summary(load_global_proxy()))+'\nОтправьте новый прокси или «удалить».')
+        elif action=='search':
+            await state.set_state(Flow.search); await screen(q,'Отправьте номер или его часть.')
+        elif action=='broadcast':
+            await state.set_state(Flow.broadcast); await screen(q,'Отправьте сообщение для рассылки пользователям с доступом.')
+        elif action=='scan':
+            await screen(q,'Проверяю номера…')
+            accounts=db.listing()+db.listing('history'); sem=asyncio.Semaphore(5)
+            async def check(a):
+                if a['terminated_at']: return 'ended'
+                async with sem:
+                    result=await manager.verify_session_file_alive(a['session_path'])
+                return 'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')
+            results=await asyncio.gather(*(check(a) for a in accounts))
+            await screen(q,f'Живые: {results.count("alive")}\nНевалидные: {results.count("invalid")}\nОшибки/нужна повторная проверка: {results.count("network")}\nЗавершены: {results.count("ended")}',admin_kb())
+    except Exception as exc:
+        logging.exception('Vault action failed: %s',verb)
+        await q.message.answer('Ошибка: '+str(exc)[:1000])
+
+async def import_session(path):
+    result=await manager.verify_session_file_alive(path)
+    if not result.get('alive'): return f'{path.name}: не принят — {result.get("error","ошибка проверки")}'
+    actual=Path(result.get('session_path') or path)
+    phone=result.get('phone')
+    destination=FILES/(uuid.uuid4().hex+'.session')
+    shutil.copy2(actual,destination)
+    try:
+        write_session_metadata(destination,metadata(actual),default_api_id=settings.api_id,default_api_hash=settings.api_hash,extra={'phone':phone})
+        if not db.add(phone,destination):
+            destination.unlink(); destination.with_suffix('.json').unlink(missing_ok=True)
+            return f'{phone}: уже в хранилище'
+    except Exception:
+        destination.unlink(missing_ok=True); destination.with_suffix('.json').unlink(missing_ok=True); raise
+    return f'{phone}: добавлен'
+
+def extract_upload(target, batch):
+    with zipfile.ZipFile(target) as z:
+        members=[i for i in z.infolist() if not i.is_dir() and Path(i.filename).suffix.lower() in {'.session','.json'}]
+        if sum(i.file_size for i in members)>150*1024*1024 or len(members)>1000:
+            raise ValueError('Слишком большой архив.')
+        destinations=set()
+        for item in members:
+            dest=(batch/item.filename).resolve()
+            if not dest.is_relative_to(batch.resolve()) or dest in destinations:
+                raise ValueError('Недопустимый или повторный путь в ZIP.')
+            destinations.add(dest)
+        for item in members:
+            dest=(batch/item.filename).resolve()
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            dest.write_bytes(z.read(item))
+
+@dp.message()
+async def message(m, state: FSMContext):
+    if not admin(m.from_user.id):
+        return await m.answer('Выберите действие.',reply_markup=home(m.from_user.id))
+    current=await state.get_state(); uid=m.from_user.id
+    try:
+        if current==Flow.files.state:
+            if not m.document: return await m.answer('Отправьте файл session, json или ZIP.')
+            if m.document.file_size and m.document.file_size>45*1024*1024: raise ValueError('Файл больше 45 МБ.')
+            folder=Path((await state.get_data())['folder'])
+            name=Path(m.document.file_name or '').name
+            if Path(name).suffix.lower() not in {'.session','.json','.zip'}: raise ValueError('Нужен session, json или ZIP.')
+            target=folder/name
+            if target.exists(): raise ValueError('Файл с таким именем уже загружен.')
+            await m.bot.download(m.document,destination=target)
+            if target.suffix.lower()=='.zip':
+                batch=folder/uuid.uuid4().hex; batch.mkdir()
+                try:
+                    await asyncio.to_thread(extract_upload, target, batch)
+                except Exception:
+                    shutil.rmtree(batch)
+                    target.unlink(missing_ok=True)
+                    raise
+            await m.answer('Файл принят. Загрузите остальные или нажмите «Готово».')
+        elif current==Flow.phone.state:
+            await manager.send_code(uid,m.text or '')
+            await state.set_state(Flow.code); await m.answer('Введите код Telegram.')
+        elif current in {Flow.code.state,Flow.twofa.state}:
+            if current==Flow.code.state:
+                result=await manager.submit_code(uid,m.text or '')
+                if not result.get('ok'): return await m.answer('Неверный код. Повторите ввод.')
+                if result.get('need_password'):
+                    await state.set_state(Flow.twofa); return await m.answer('Введите пароль 2FA.')
+            else: await manager.submit_password(uid,m.text or '')
+            flow=manager.get(uid)
+            await flow.client.disconnect()
+            try: result=await import_session(Path(str(flow.temp_session_base)+'.session'))
+            finally: await manager.cleanup(uid)
+            await state.clear(); await m.answer(result,reply_markup=admin_kb())
+        elif current==Flow.proxy.state:
+            value=(m.text or '').strip()
+            save_global_proxy(None if value.lower()=='удалить' else parse_proxy_input(value))
+            await state.clear(); await m.answer('Прокси сохранён.',reply_markup=admin_kb())
+        elif current==Flow.search.state:
+            needle=''.join(c for c in (m.text or '') if c.isdigit())
+            if not needle: raise ValueError('Введите цифры номера.')
+            matches=[a for a in db.listing()+db.listing('history') if needle in a['phone']]
+            await state.clear()
+            for offset in range(0,len(matches),15):
+                await m.answer('Найденные номера',reply_markup=kb([[('+'+a['phone'],f'open:{a["id"]}')] for a in matches[offset:offset+15]]))
+            if not matches: await m.answer('Ничего не найдено.',reply_markup=admin_kb())
+        elif current==Flow.broadcast.state:
+            await state.clear(); good=bad=0
+            for user in db.users():
+                try:
+                    await m.bot.copy_message(user['user_id'],m.chat.id,m.message_id); good+=1
+                except Exception: bad+=1
+                await asyncio.sleep(.05)
+            await m.answer(f'Доставлено: {good}. Ошибок: {bad}.',reply_markup=admin_kb())
+        else: await m.answer('Выберите действие.',reply_markup=home(uid))
+    except Exception as exc:
+        logging.exception('Vault input failed')
+        await m.answer('Ошибка: '+str(exc)[:1000])
+
+async def main_async():
+    global settings, manager
+    settings=load_settings(); manager=ShopSessionManager(settings)
+    FILES.mkdir(parents=True,exist_ok=True); db.init()
+    dp.update.outer_middleware(Access())
+    async with Bot(settings.bot_token) as bot:
+        try: await dp.start_polling(bot)
+        finally:
+            for uid in list(manager.active): await manager.cleanup(uid)
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main_async())

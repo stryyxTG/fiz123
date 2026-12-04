@@ -1,0 +1,8 @@
+aiogram>=3.31,<4
+aiosqlite
+Telethon==1.45.0
+opentele2
+openpyxl
+python-dotenv
+PySocks
+Pillow>=10.0

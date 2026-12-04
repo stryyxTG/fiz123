@@ -270,3 +270,42 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         q.message.edit_text.side_effect=TelegramBadRequest(EditMessageText(text='test'), 'Bad Request: message is not modified')
         await app.callback(q,State())
         q.message.answer.assert_not_awaited()
+
+    async def test_owner_adds_admin_and_regular_admin_cannot_manage_admins(self):
+        db.init_admins({1},1)
+        state=State()
+        await app.callback(self.query('admin_add'),state)
+        self.assertEqual(state.value,app.Flow.admin_id.state)
+        await app.message(self.msg(text='22'),state)
+        self.assertTrue(app.admin(22))
+        for action in ('admins:0','admin_add','admin_remove:1'):
+            q=self.query(action,22)
+            await app.callback(q,State())
+            q.message.edit_text.assert_not_awaited()
+        await app.message(self.msg(uid=22,text='33'),State(app.Flow.admin_id.state))
+        self.assertFalse(app.admin(33))
+
+    async def test_removed_config_admin_does_not_return_after_restart(self):
+        db.init_admins({1,22},1)
+        self.assertTrue(app.admin(22))
+        await app.callback(self.query('admin_remove:22'),State())
+        self.assertFalse(app.admin(22))
+        db.init_admins({1,22},1)
+        self.assertFalse(app.admin(22))
+
+    async def test_owner_cannot_be_removed(self):
+        db.init_admins({1},1)
+        await app.callback(self.query('admin_remove:1'),State())
+        self.assertTrue(app.admin(1))
+
+    async def test_session_discovery_is_case_insensitive_on_linux(self):
+        folder=self.root/'upload'; folder.mkdir()
+        (folder/'a.SESSION').write_bytes(b'test')
+        # Emulate Linux glob semantics even on Windows.
+        original=Path.rglob
+        def linux_glob(path, pattern):
+            if pattern=='*.session': return iter(())
+            return original(path,pattern)
+        with patch.object(Path,'rglob',linux_glob):
+            await app.callback(self.query('files_done'),State(app.Flow.files.state,folder=str(folder)))
+        self.assertEqual(len(db.listing()),1)

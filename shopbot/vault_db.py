@@ -29,6 +29,7 @@ def init():
         db.executescript('''
         CREATE TABLE IF NOT EXISTS access(user_id INTEGER PRIMARY KEY, username TEXT, granted_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS accounts(
           id INTEGER PRIMARY KEY, phone TEXT UNIQUE NOT NULL, session_path TEXT NOT NULL,
           added_at TEXT NOT NULL, owner_id INTEGER, issued_at TEXT, recipient_username TEXT,
@@ -38,6 +39,29 @@ def init():
         if 'recipient_username' not in {r[1] for r in db.execute('PRAGMA table_info(accounts)')}:
             db.execute('ALTER TABLE accounts ADD COLUMN recipient_username TEXT')
         db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('password', password()))
+
+def init_admins(admin_ids, owner_id):
+    with connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if not db.execute("SELECT 1 FROM meta WHERE key='admins_initialized'").fetchone():
+            db.executemany('INSERT OR IGNORE INTO admins VALUES (?)', [(uid,) for uid in admin_ids])
+            db.execute("INSERT INTO meta VALUES ('admins_initialized','1')")
+        db.execute('INSERT OR IGNORE INTO admins VALUES (?)', (owner_id,))
+
+def admin_list():
+    with connection() as db:
+        return [r[0] for r in db.execute('SELECT user_id FROM admins ORDER BY user_id')]
+
+def admins_initialized():
+    with connection() as db:
+        return db.execute("SELECT 1 FROM meta WHERE key='admins_initialized'").fetchone() is not None
+
+def change_admin(user_id, enabled):
+    with connection() as db:
+        if enabled:
+            db.execute('INSERT OR IGNORE INTO admins VALUES (?)', (user_id,))
+        else:
+            db.execute('DELETE FROM admins WHERE user_id=?', (user_id,))
 
 def has_access(user_id):
     with connection() as db:

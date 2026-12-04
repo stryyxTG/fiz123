@@ -42,6 +42,7 @@ class Flow(StatesGroup):
     proxy = State()
     search = State()
     broadcast = State()
+    admin_id = State()
 
 def esc(value):
     return html.escape(str(value or '—'))
@@ -50,7 +51,10 @@ def metadata(path):
     return load_session_metadata(path, default_api_id=settings.api_id, default_api_hash=settings.api_hash)
 
 def admin(uid):
-    return uid in settings.admin_ids
+    return uid == owner_id() or uid in db.admin_list() or (not db.admins_initialized() and uid in settings.admin_ids)
+
+def owner_id():
+    return getattr(settings, 'primary_admin_id', 0) or next(iter(settings.admin_ids))
 
 def kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c) for t,c in row] for row in rows])
@@ -60,12 +64,14 @@ def home(uid):
     if admin(uid): rows.append([('Админка','admin')])
     return kb(rows)
 
-def admin_kb():
-    return kb([[('Добавить аккаунты','add')],[('Номера в хранилище','list:stock:0')],
+def admin_kb(uid=None):
+    rows = [[('Добавить аккаунты','add')],[('Номера в хранилище','list:stock:0')],
       [('Статистика','admin_stats')],[('Прокси','proxy')],[('Поиск номера','search')],
       [('Пользователи с доступом','users:0')],[('Получить пароль','password')],
       [('История выдачи','list:history:0')],[('Скан номеров','scan')],
-      [('Рассылка','broadcast')],[('Главное меню','home')]])
+      [('Рассылка','broadcast')],[('Главное меню','home')]]
+    if uid == owner_id(): rows.insert(-1, [('Администраторы','admins:0')])
+    return kb(rows)
 
 async def screen(q, text, markup=None):
     try:
@@ -182,7 +188,7 @@ async def callback(q, state: FSMContext):
     try:
         if action in {'home','admin'}:
             await clear_flow(state); await manager.cleanup(uid)
-            await screen(q,'Хранилище номеров' if action=='home' else 'Админка',home(uid) if action=='home' else admin_kb())
+            await screen(q,'Хранилище номеров' if action=='home' else 'Админка',home(uid) if action=='home' else admin_kb(uid))
         elif action == 'take':
             a = db.allocate(uid)
             if a: await card(q,db.get(a['id']))
@@ -227,6 +233,23 @@ async def callback(q, state: FSMContext):
                 elif verb=='end':
                     if not await manager.logout_and_delete_session_path(a['session_path']): raise ValueError('Не удалось подтвердить завершение сессии.')
                     db.event(a['id'],'terminated_at'); await card(q,db.get(a['id']))
+        elif verb in {'admins','admin_add','admin_remove'}:
+            if uid != owner_id(): return
+            if verb == 'admin_add':
+                await clear_flow(state)
+                await state.set_state(Flow.admin_id)
+                return await screen(q,'Отправьте Telegram ID нового администратора (числом).')
+            if verb == 'admin_remove':
+                target = int(action.split(':')[1])
+                if target == owner_id(): return
+                db.change_admin(target, False)
+            page = max(0,int(action.split(':')[1])) if verb == 'admins' else 0
+            admins = db.admin_list()
+            rows = [[(f'Удалить {target}',f'admin_remove:{target}')] for target in admins[page*15:(page+1)*15] if target != owner_id()]
+            if page: rows.append([('←',f'admins:{page-1}')])
+            if len(admins) > (page+1)*15: rows.append([('→',f'admins:{page+1}')])
+            rows.extend([[('Добавить администратора','admin_add')],[('Админка','admin')]])
+            await screen(q,f'Главный администратор: {owner_id()}\nАдминистраторов: {len(admins)}',kb(rows))
         elif action=='password':
             await screen(q,'Одноразовый пароль:\n<code>'+db.current_password()+'</code>\nПосле предоставления доступа новому пользователю пароль автоматически меняется.')
         elif verb=='users':
@@ -257,7 +280,8 @@ async def callback(q, state: FSMContext):
             await screen(q,'Проверяю аккаунты…')
             results=[]
             try:
-                for path in folder.rglob('*.session'):
+                for path in folder.rglob('*'):
+                    if not path.is_file() or path.suffix.lower() != '.session': continue
                     try: results.append(await import_session(path))
                     except Exception as exc: results.append(f'{path.name}: {exc}')
             finally: shutil.rmtree(folder)
@@ -326,7 +350,15 @@ async def message(m, state: FSMContext):
         return await m.answer('Выберите действие.',reply_markup=home(m.from_user.id))
     current=await state.get_state(); uid=m.from_user.id
     try:
-        if current==Flow.files.state:
+        if current==Flow.admin_id.state:
+            if uid != owner_id(): return
+            text = (m.text or '').strip()
+            if not text.isascii() or not text.isdigit() or int(text) <= 0:
+                return await m.answer('Введите положительный Telegram ID числом.')
+            db.change_admin(int(text), True)
+            await state.clear()
+            await m.answer('Администратор добавлен.',reply_markup=admin_kb(uid))
+        elif current==Flow.files.state:
             if not m.document: return await m.answer('Отправьте файл session, json или ZIP.')
             if m.document.file_size and m.document.file_size>45*1024*1024: raise ValueError('Файл больше 45 МБ.')
             folder=Path((await state.get_data())['folder'])
@@ -388,6 +420,7 @@ async def main_async():
     global settings, manager
     settings=load_settings(); manager=ShopSessionManager(settings)
     FILES.mkdir(parents=True,exist_ok=True); db.init()
+    db.init_admins(settings.admin_ids, owner_id())
     dp.update.outer_middleware(Access())
     async with Bot(settings.bot_token) as bot:
         try: await dp.start_polling(bot)

@@ -57,10 +57,10 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         db.add('79990000000', source)
         return db.allocate(owner) if owner else db.get(db.listing()[0]['id'])
 
-    async def test_middleware_password_rotation_and_existing_access(self):
+    async def test_middleware_permanent_password_and_existing_access(self):
         handler=AsyncMock(); password=db.current_password(); m=self.msg(2,password)
         await app.Access()(handler,NS(message=m,callback_query=None),{})
-        self.assertTrue(db.has_access(2)); self.assertNotEqual(password,db.current_password())
+        self.assertTrue(db.has_access(2)); self.assertEqual(password,db.current_password())
         handler.assert_not_awaited()
         await app.Access()(handler,NS(message=self.msg(2,'/start'),callback_query=None),{})
         handler.assert_awaited_once()

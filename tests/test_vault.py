@@ -16,13 +16,20 @@ class VaultTests(unittest.TestCase):
         db.DB_PATH = self.original
         self.temp.cleanup()
 
-    def test_password_can_grant_only_one_new_user(self):
+    def test_permanent_password_grants_multiple_users(self):
         supplied = db.current_password()
         with concurrent.futures.ThreadPoolExecutor() as pool:
             results = list(pool.map(lambda uid: db.grant(uid,'name',supplied), range(10,20)))
-        self.assertEqual(sum(results),1)
-        self.assertNotEqual(supplied,db.current_password())
-        self.assertEqual(len(db.users()),1)
+        self.assertEqual(sum(results),10)
+        self.assertEqual(supplied,db.current_password())
+        self.assertEqual(len(db.users()),10)
+
+    def test_configured_password_replaces_old_password_and_survives_init(self):
+        db.set_password('test-fixed-password')
+        db.init()
+        self.assertEqual(db.current_password(),'test-fixed-password')
+        self.assertFalse(db.grant(42,'tester','wrong'))
+        self.assertTrue(db.grant(42,'tester','test-fixed-password'))
 
     def test_parallel_allocation_never_duplicates(self):
         for n in range(10): db.add(str(79000000000+n),'fake.session')

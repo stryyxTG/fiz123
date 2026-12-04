@@ -112,7 +112,7 @@ class Access(BaseMiddleware):
             if db.grant(uid,obj.from_user.username,obj.text.strip()):
                 await obj.answer('Доступ открыт.',reply_markup=home(uid))
                 return
-        await obj.answer('Для доступа введите одноразовый пароль, полученный у администратора.')
+        await obj.answer('Для доступа введите пароль, полученный у администратора.')
 
 @dp.message(CommandStart())
 async def start(m, state: FSMContext):
@@ -251,7 +251,7 @@ async def callback(q, state: FSMContext):
             rows.extend([[('Добавить администратора','admin_add')],[('Админка','admin')]])
             await screen(q,f'Главный администратор: {owner_id()}\nАдминистраторов: {len(admins)}',kb(rows))
         elif action=='password':
-            await screen(q,'Одноразовый пароль:\n<code>'+db.current_password()+'</code>\nПосле предоставления доступа новому пользователю пароль автоматически меняется.')
+            await screen(q,'Пароль доступа:\n<code>'+esc(db.current_password())+'</code>\nПароль постоянный и не меняется после входа пользователей.')
         elif verb=='users':
             page=int(action.split(':')[1]); users=db.users(); rows=[]
             for u in users[page*15:(page+1)*15]:
@@ -420,6 +420,8 @@ async def main_async():
     global settings, manager
     settings=load_settings(); manager=ShopSessionManager(settings)
     FILES.mkdir(parents=True,exist_ok=True); db.init()
+    if settings.access_password:
+        db.set_password(settings.access_password)
     db.init_admins(settings.admin_ids, owner_id())
     dp.update.outer_middleware(Access())
     async with Bot(settings.bot_token) as bot:

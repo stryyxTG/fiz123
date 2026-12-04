@@ -76,8 +76,13 @@ def grant(user_id, username, supplied):
         if not secrets.compare_digest(current, supplied):
             return False
         db.execute('INSERT INTO access VALUES (?,?,?)', (user_id, username or '', now()))
-        db.execute("UPDATE meta SET value=? WHERE key='password'", (password(),))
         return True
+
+def set_password(value):
+    if not value:
+        raise ValueError('Password must not be empty')
+    with connection() as db:
+        db.execute("UPDATE meta SET value=? WHERE key='password'", (value,))
 
 def current_password():
     with connection() as db:

@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
@@ -19,6 +20,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile
 from . import vault_db as db
+from .vault_audit import record, watcher as audit_watcher
 from .vault_config import load_settings
 from .paths import DATA_DIR, RUNTIME_DIR
 from .session_flow import ShopSessionManager
@@ -102,6 +104,7 @@ class Access(BaseMiddleware):
         if admin(uid) or db.has_access(uid):
             return await handler(event,data)
         if event.callback_query:
+            record(obj.from_user, 'access_denied', 'denied')
             await obj.answer('Сначала введите пароль в личном чате.',show_alert=True)
             return
         if obj.text and not obj.text.startswith('/'):
@@ -110,9 +113,28 @@ class Access(BaseMiddleware):
                 return
             cooldowns[uid] = time.monotonic()
             if db.grant(uid,obj.from_user.username,obj.text.strip()):
+                record(obj.from_user, 'access_granted')
                 await obj.answer('Доступ открыт.',reply_markup=home(uid))
                 return
+            record(obj.from_user, 'access_denied', 'denied')
         await obj.answer('Для доступа введите пароль, полученный у администратора.')
+
+class AuditActions(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        obj = event.message or event.callback_query
+        if not obj or not obj.from_user: return
+        # Record action identifiers, never message text (passwords, codes, proxies).
+        if event.callback_query:
+            verb = (obj.data or '').split(':')[0]
+            known = {'home','take','stats','list','open','code','session','tdata','end_ask','end',
+                     'admin','admins','admin_add','admin_remove','password','users','user','revoke',
+                     'add','add_phone','add_files','files_done','download_all','proxy','search','broadcast','scan'}
+            record(obj.from_user, 'button', 'requested', button=verb if verb in known else 'unknown')
+        else:
+            state = data.get('state')
+            phase = await state.get_state() if state else None
+            record(obj.from_user, 'input', 'requested', stage=phase or 'menu')
+        return await handler(event, data)
 
 @dp.message(CommandStart())
 async def start(m, state: FSMContext):
@@ -184,15 +206,20 @@ async def callback(q, state: FSMContext):
     # Every callback is checked independently; old shop callbacks are never routed.
     user_actions = {'home','take','stats','list','open','code','session','tdata','end_ask','end'}
     verb = action.split(':')[0]
-    if verb not in user_actions and not admin(uid): return
+    if verb not in user_actions and not admin(uid):
+        record(q.from_user, 'access_denied', 'denied')
+        return
+    a = None
     try:
         if action in {'home','admin'}:
             await clear_flow(state); await manager.cleanup(uid)
             await screen(q,'Хранилище номеров' if action=='home' else 'Админка',home(uid) if action=='home' else admin_kb(uid))
         elif action == 'take':
-            a = db.allocate(uid)
+            a = db.allocate(uid, getattr(q.from_user, 'username', ''))
             if a: await card(q,db.get(a['id']))
-            else: await screen(q,'Свободных номеров пока нет.')
+            else:
+                record(q.from_user, 'take', 'empty')
+                await screen(q,'Свободных номеров пока нет.')
         elif action in {'stats','admin_stats'}:
             await screen(q,'Выдано номеров:\n'+db.stats(None if action=='admin_stats' else uid))
         elif verb == 'list':
@@ -209,18 +236,29 @@ async def callback(q, state: FSMContext):
             await screen(q,f'Номеров: {len(accounts)}',kb(rows))
         elif verb in {'open','code','session','tdata','end_ask','end'}:
             a=db.get(int(action.split(':')[1]))
-            if not a or (a['owner_id']!=uid and not admin(uid)): return
-            if verb=='open': return await card(q,a)
-            if a['terminated_at']: return await screen(q,'Сессия бота уже завершена.')
+            if not a or (a['owner_id']!=uid and not admin(uid)):
+                record(q.from_user, verb, 'denied', a)
+                return
+            if verb=='open':
+                await card(q,a)
+                record(q.from_user, 'open', account=a)
+                return
+            if a['terminated_at']:
+                record(q.from_user, verb, 'denied', a, reason='session_terminated')
+                return await screen(q,'Сессия бота уже завершена.')
             async with locks.setdefault(a['id'],asyncio.Lock()):
-                if db.get(a['id'])['terminated_at']: return await screen(q,'Сессия бота уже завершена.')
+                if db.get(a['id'])['terminated_at']:
+                    record(q.from_user, verb, 'denied', a, reason='session_terminated')
+                    return await screen(q,'Сессия бота уже завершена.')
                 if verb=='code':
                     key=('code',uid,a['id'])
                     if time.monotonic()-cooldowns.get(key,0)<5:
+                        record(q.from_user, 'code', 'cooldown', a)
                         return await q.message.answer('Повторный запрос кода доступен через 5 секунд.')
                     cooldowns[key]=time.monotonic()
                     code=await manager.fetch_code_from_session_path(a['session_path'])
                     await q.message.answer(esc(code),parse_mode='HTML'); db.event(a['id'],'code_at')
+                    record(q.from_user, 'code', account=a)
                 elif verb in {'session','tdata'}:
                     with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
                         folder=Path(temp); path=folder/'accounts.zip'
@@ -228,11 +266,14 @@ async def callback(q, state: FSMContext):
                         else: path=await tdata_archive(a,folder)
                         await q.message.answer_document(FSInputFile(path))
                     db.event(a['id'],'session_at' if verb=='session' else 'tdata_at')
+                    record(q.from_user, verb, account=a)
                 elif verb=='end_ask':
                     await screen(q,'Завершить сессию бота? Получение кода и скачивание файлов станут недоступны. Сохраните нужные файлы заранее.',kb([[('Завершить',f'end:{a["id"]}')],[('Назад',f'open:{a["id"]}')]]))
                 elif verb=='end':
                     if not await manager.logout_and_delete_session_path(a['session_path']): raise ValueError('Не удалось подтвердить завершение сессии.')
-                    db.event(a['id'],'terminated_at'); await card(q,db.get(a['id']))
+                    db.event(a['id'],'terminated_at')
+                    record(q.from_user, 'end', account=a)
+                    await card(q,db.get(a['id']))
         elif verb in {'admins','admin_add','admin_remove'}:
             if uid != owner_id(): return
             if verb == 'admin_add':
@@ -243,6 +284,7 @@ async def callback(q, state: FSMContext):
                 target = int(action.split(':')[1])
                 if target == owner_id(): return
                 db.change_admin(target, False)
+                record(q.from_user, 'admin_removed', target_id=target)
             page = max(0,int(action.split(':')[1])) if verb == 'admins' else 0
             admins = db.admin_list()
             rows = [[(f'Удалить {target}',f'admin_remove:{target}')] for target in admins[page*15:(page+1)*15] if target != owner_id()]
@@ -262,7 +304,10 @@ async def callback(q, state: FSMContext):
         elif verb=='user':
             target=int(action.split(':')[1]); await screen(q,f'ID: {target}',kb([[('Отозвать доступ',f'revoke:{target}')],[('Назад','users:0')]]))
         elif verb=='revoke':
-            db.revoke(int(action.split(':')[1])); await screen(q,'Доступ отозван.',admin_kb())
+            target = int(action.split(':')[1])
+            db.revoke(target)
+            record(q.from_user, 'access_revoked', target_id=target)
+            await screen(q,'Доступ отозван.',admin_kb())
         elif action=='add':
             await clear_flow(state); await manager.cleanup(uid)
             await screen(q,'Добавить аккаунты',kb([[('По номеру + код','add_phone')],[('Session / JSON / ZIP','add_files')],[('Админка','admin')]]))
@@ -282,15 +327,21 @@ async def callback(q, state: FSMContext):
             try:
                 for path in folder.rglob('*'):
                     if not path.is_file() or path.suffix.lower() != '.session': continue
-                    try: results.append(await import_session(path))
-                    except Exception as exc: results.append(f'{path.name}: {exc}')
+                    try: results.append(await import_session(path, q.from_user))
+                    except Exception as exc:
+                        record(q.from_user, 'account_import', 'error', error_type=type(exc).__name__)
+                        results.append(f'{path.name}: {exc}')
             finally: shutil.rmtree(folder)
             for offset in range(0,len(results),20): await q.message.answer('\n'.join(results[offset:offset+20])[:4000])
             await screen(q,'Загрузка завершена.',admin_kb())
         elif action=='download_all':
+            accounts = db.listing()
             with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
-                path=Path(temp)/'storage.zip'; await asyncio.to_thread(zip_accounts,db.listing(),path)
+                path=Path(temp)/'storage.zip'; await asyncio.to_thread(zip_accounts,accounts,path)
+                exported = [item for item in accounts if Path(item['session_path']).exists()]
                 await q.message.answer_document(FSInputFile(path))
+                for item in exported:
+                    record(q.from_user, 'download_all', account=item)
         elif action=='proxy':
             await state.set_state(Flow.proxy)
             await screen(q,'Текущий прокси: '+esc(format_proxy_summary(load_global_proxy()))+'\nОтправьте новый прокси или «удалить».')
@@ -307,14 +358,19 @@ async def callback(q, state: FSMContext):
                     result=await manager.verify_session_file_alive(a['session_path'])
                 return 'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')
             results=await asyncio.gather(*(check(a) for a in accounts))
+            for item, result in zip(accounts, results):
+                record(q.from_user, 'scan', 'completed', item, result=result)
             await screen(q,f'Живые: {results.count("alive")}\nНевалидные: {results.count("invalid")}\nОшибки/нужна повторная проверка: {results.count("network")}\nЗавершены: {results.count("ended")}',admin_kb())
     except Exception as exc:
+        record(q.from_user, verb if verb in user_actions else 'button', 'error', a, error_type=type(exc).__name__)
         logging.exception('Vault action failed: %s',verb)
         await q.message.answer('Ошибка: '+str(exc)[:1000])
 
-async def import_session(path):
+async def import_session(path, actor=None):
     result=await manager.verify_session_file_alive(path)
-    if not result.get('alive'): return f'{path.name}: не принят — {result.get("error","ошибка проверки")}'
+    if not result.get('alive'):
+        if actor: record(actor, 'account_import', 'invalid')
+        return f'{path.name}: не принят — {result.get("error","ошибка проверки")}'
     actual=Path(result.get('session_path') or path)
     phone=result.get('phone')
     destination=FILES/(uuid.uuid4().hex+'.session')
@@ -322,10 +378,14 @@ async def import_session(path):
     try:
         write_session_metadata(destination,metadata(actual),default_api_id=settings.api_id,default_api_hash=settings.api_hash,extra={'phone':phone})
         if not db.add(phone,destination):
+            if actor: record(actor, 'account_import', 'duplicate', phone=str(phone))
             destination.unlink(); destination.with_suffix('.json').unlink(missing_ok=True)
             return f'{phone}: уже в хранилище'
     except Exception:
         destination.unlink(missing_ok=True); destination.with_suffix('.json').unlink(missing_ok=True); raise
+    if actor:
+        added = next(item for item in db.listing() if item['session_path'] == str(destination))
+        record(actor, 'account_import', account=added)
     return f'{phone}: добавлен'
 
 def extract_upload(target, batch):
@@ -356,6 +416,7 @@ async def message(m, state: FSMContext):
             if not text.isascii() or not text.isdigit() or int(text) <= 0:
                 return await m.answer('Введите положительный Telegram ID числом.')
             db.change_admin(int(text), True)
+            record(m.from_user, 'admin_added', target_id=int(text))
             await state.clear()
             await m.answer('Администратор добавлен.',reply_markup=admin_kb(uid))
         elif current==Flow.files.state:
@@ -388,12 +449,13 @@ async def message(m, state: FSMContext):
             else: await manager.submit_password(uid,m.text or '')
             flow=manager.get(uid)
             await flow.client.disconnect()
-            try: result=await import_session(Path(str(flow.temp_session_base)+'.session'))
+            try: result=await import_session(Path(str(flow.temp_session_base)+'.session'), m.from_user)
             finally: await manager.cleanup(uid)
             await state.clear(); await m.answer(result,reply_markup=admin_kb())
         elif current==Flow.proxy.state:
             value=(m.text or '').strip()
             save_global_proxy(None if value.lower()=='удалить' else parse_proxy_input(value))
+            record(m.from_user, 'proxy_changed', mode='deleted' if value.lower()=='удалить' else 'updated')
             await state.clear(); await m.answer('Прокси сохранён.',reply_markup=admin_kb())
         elif current==Flow.search.state:
             needle=''.join(c for c in (m.text or '') if c.isdigit())
@@ -411,8 +473,10 @@ async def message(m, state: FSMContext):
                 except Exception: bad+=1
                 await asyncio.sleep(.05)
             await m.answer(f'Доставлено: {good}. Ошибок: {bad}.',reply_markup=admin_kb())
+            record(m.from_user, 'broadcast', delivered=good, failed=bad)
         else: await m.answer('Выберите действие.',reply_markup=home(uid))
     except Exception as exc:
+        record(m.from_user, 'input', 'error', stage=current, error_type=type(exc).__name__)
         logging.exception('Vault input failed')
         await m.answer('Ошибка: '+str(exc)[:1000])
 
@@ -424,9 +488,14 @@ async def main_async():
         db.set_password(settings.access_password)
     db.init_admins(settings.admin_ids, owner_id())
     dp.update.outer_middleware(Access())
+    dp.update.outer_middleware(AuditActions())
     async with Bot(settings.bot_token) as bot:
+        log_task = asyncio.create_task(audit_watcher(bot, settings.log_channel_id)) if settings.log_channel_id else None
         try: await dp.start_polling(bot)
         finally:
+            if log_task:
+                log_task.cancel()
+                with suppress(asyncio.CancelledError): await log_task
             for uid in list(manager.active): await manager.cleanup(uid)
 
 def main():

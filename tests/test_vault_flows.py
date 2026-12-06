@@ -113,6 +113,9 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         await app.callback(q,State()); await app.callback(q,State())
         app.manager.fetch_code_from_session_path.assert_awaited_once()
         self.assertTrue(db.get(a['id'])['code_at'])
+        events=[e for e in db.pending_audit() if e['action']=='code']
+        self.assertEqual([e['status'] for e in events],['success','cooldown'])
+        self.assertNotIn('12345',json.dumps(events))
 
     async def test_failed_code_delivery_is_not_logged(self):
         a=self.account(); q=self.query(f'code:{a["id"]}',2)
@@ -135,6 +138,8 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         q.message.answer_document.side_effect=RuntimeError('delivery failed')
         with self.assertLogs(level='ERROR'): await app.callback(q,State())
         self.assertIsNone(db.get(a['id'])['session_at'])
+        events=[e for e in db.pending_audit() if e['action']=='session']
+        self.assertEqual([e['status'] for e in events],['error'])
 
     async def test_termination_confirmation_and_success(self):
         a=self.account(); q=self.query(f'end_ask:{a["id"]}',2)
@@ -309,3 +314,17 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(Path,'rglob',linux_glob):
             await app.callback(self.query('files_done'),State(app.Flow.files.state,folder=str(folder)))
         self.assertEqual(len(db.listing()),1)
+
+    async def test_input_audit_does_not_record_passwords_or_codes(self):
+        m=self.msg(text='SECRET_PASSWORD_AND_CODE')
+        handler=AsyncMock()
+        await app.AuditActions()(handler,NS(message=m,callback_query=None),{'state':State(app.Flow.twofa.state)})
+        events=db.pending_audit()
+        self.assertNotIn(m.text,json.dumps(events))
+        self.assertEqual(json.loads(events[0]['details'])['stage'],app.Flow.twofa.state)
+
+    async def test_channel_outage_is_not_on_user_action_path(self):
+        a=self.account(); q=self.query(f'code:{a["id"]}',2)
+        await app.callback(q,State())
+        self.assertTrue(db.get(a['id'])['code_at'])
+        self.assertTrue(any(e['action']=='code' and e['status']=='success' for e in db.pending_audit()))

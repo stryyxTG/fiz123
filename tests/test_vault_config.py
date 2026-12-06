@@ -6,11 +6,11 @@ from shopbot.vault_config import load_settings
 class VaultConfigTests(unittest.TestCase):
     def test_first_admin_keeps_configured_order(self):
         for ids in ('99,12,34', [99,12,34]):
-            raw = {'BOT_TOKEN':'test','ADMIN_IDS':ids,'API_ID':2040,'API_HASH':'hash','LOG_CHANNEL_ID':'invalid-ignored'}
+            raw = {'BOT_TOKEN':'test','ADMIN_IDS':ids,'API_ID':2040,'API_HASH':'hash','LOG_CHANNEL_ID':'-1001234567890'}
             with patch('shopbot.vault_config._load_raw_config',return_value=raw), patch.dict('os.environ',{},clear=True):
                 settings=load_settings()
             self.assertEqual(settings.primary_admin_id,99)
-            self.assertFalse(hasattr(settings,'log_channel_id'))
+            self.assertEqual(settings.log_channel_id,-1001234567890)
 
     def test_old_subscription_and_payment_settings_are_ignored(self):
         raw = {'BOT_TOKEN':'test', 'ADMIN_IDS':'12,34', 'API_ID':'2040', 'API_HASH':'hash',

@@ -13,6 +13,7 @@ class VaultSettings:
     api_hash: str
     primary_admin_id: int = 0
     access_password: str = ''
+    log_channel_id: int = 0
 
 
 def load_settings() -> VaultSettings:
@@ -36,6 +37,7 @@ def load_settings() -> VaultSettings:
         api_hash=str(value('API_HASH', 'api_hash')).strip(),
         primary_admin_id=ordered_admins[0] if ordered_admins else 0,
         access_password=str(value('ACCESS_PASSWORD')).strip(),
+        log_channel_id=int(value('LOG_CHANNEL_ID', default=0)),
     )
     missing = [key for key, present in (
         ('BOT_TOKEN', result.bot_token), ('ADMIN_IDS', result.admin_ids),

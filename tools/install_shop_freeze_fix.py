@@ -36,6 +36,32 @@ def patched(source):
     result=''.join(lines); compile(result,'session_flow.py','exec')
     return result
 
+class PreserveFiles(ast.NodeTransformer):
+    def visit_Await(self,node):
+        if isinstance(node.value,ast.Call) and isinstance(node.value.func,ast.Name) and node.value.func.id=='remove_product_files_without_logout':
+            return ast.Tuple(elts=[ast.Constant('verification_files_preserved'),ast.Constant(0),ast.Constant(0)],ctx=ast.Load())
+        return self.generic_visit(node)
+
+def patched_app(source):
+    tree=ast.parse(source); lines=source.splitlines(keepends=True); replacements=[]
+    methods={n.name:n for n in tree.body if isinstance(n,ast.AsyncFunctionDef)}
+    if not {'admin_scan_start','mark_product_dead_after_failed_check'}.issubset(methods):
+        raise ValueError('Unsupported shop app.py: safety hooks not found')
+    scan=methods['admin_scan_start']
+    scan.body=ast.parse('''await ensure_known_user(query)
+if not is_admin(query.from_user.id): return
+await safe_callback_answer(query, "Глубокая проверка временно отключена.", show_alert=True)
+await safe_edit(query.message, "Глубокая проверка временно отключена до выяснения массовых заморозок. Используйте одиночную проверку карточки. Файлы аккаунтов сохраняются.")
+''').body
+    cleanup=methods['mark_product_dead_after_failed_check']
+    PreserveFiles().visit(cleanup)
+    for node in (scan,cleanup):
+        start=min([node.lineno]+[d.lineno for d in node.decorator_list])-1
+        ast.fix_missing_locations(node)
+        replacements.append((start,node.end_lineno,ast.unparse(node)+'\n'))
+    for start,end,text in sorted(replacements,reverse=True): lines[start:end]=[text]
+    result=''.join(lines); compile(result,'app.py','exec'); return result
+
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('shops',nargs='+'); parser.add_argument('--check',action='store_true')
     args=parser.parse_args()
@@ -45,11 +71,15 @@ def main():
         target=Path(directory).resolve()/'shopbot'/'session_flow.py'
         result=patched(target.read_text(encoding='utf-8-sig'))
         plans.append((target,result))
+        app=target.with_name('app.py')
+        plans.append((app,patched_app(app.read_text(encoding='utf-8-sig'))))
     for target,result in plans:
         if not args.check:
-            backup=target.with_name('session_flow.py.freeze-backup-'+datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f'))
+            backup=target.with_name(target.name+'.freeze-backup-'+datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f'))
             shutil.copy2(target,backup)
-            for destination,content in ((target.with_name('freeze_check.py'),helper),(target,result)):
+            outputs=[(target,result)]
+            if target.name=='session_flow.py': outputs.insert(0,(target.with_name('freeze_check.py'),helper))
+            for destination,content in outputs:
                 temporary=destination.with_name(destination.name+'.freeze-tmp')
                 try:
                     temporary.write_text(content,encoding='utf-8')

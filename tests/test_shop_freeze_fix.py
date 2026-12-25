@@ -8,6 +8,23 @@ from shopbot.freeze_check import check_freeze,finish_check
 
 
 class ShopFreezeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deep_scan_is_blocked_without_touching_accounts(self):
+        root=Path(__file__).resolve().parent.parent
+        script=runpy.run_path(str(root/'tools/install_shop_freeze_fix.py'))
+        source=(root/'shopbot/app.py').read_text(encoding='utf-8')
+        patched=script['patched_app'](source)
+        self.assertEqual(ast.dump(ast.parse(patched)),ast.dump(ast.parse(script['patched_app'](patched))))
+        nodes={n.name:n for n in ast.parse(patched).body if isinstance(n,ast.AsyncFunctionDef)}
+        scan=nodes['admin_scan_start']; scan.decorator_list=[]
+        module=ast.Module(body=[scan],type_ignores=[])
+        namespace={'ensure_known_user':AsyncMock(),'is_admin':lambda uid:True,'safe_callback_answer':AsyncMock(),'safe_edit':AsyncMock(),
+                   'CallbackQuery':object,'FSMContext':object}
+        exec(compile(ast.fix_missing_locations(module),'test','exec'),namespace)
+        await namespace['admin_scan_start'](NS(from_user=NS(id=1),message=object()),object())
+        self.assertIn('отключена',namespace['safe_edit'].call_args.args[1])
+        cleanup=nodes['mark_product_dead_after_failed_check']
+        self.assertFalse(any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='remove_product_files_without_logout' for n in ast.walk(cleanup)))
+
     async def test_unknown_is_not_healthy_and_is_not_removed(self):
         result=finish_check({'alive':True,'fatal':False,'freeze_status':'unknown'},NS(id=42,phone='79990000000'))
         self.assertFalse(result['alive']); self.assertFalse(result['fatal'])

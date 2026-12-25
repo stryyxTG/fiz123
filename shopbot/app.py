@@ -3946,31 +3946,17 @@ async def notify_dead_product_to_admins(product, error: str, context: str) -> No
 
 
 async def mark_product_dead_after_failed_check(product, error: str, context: str) -> bool:
-    product_id = int(product["product_id"])
-    previous_status = str(product["status"] or "")
-    can_mark_dead = previous_status in {"available", "waiting_code", "verifying"}
+    product_id = int(product['product_id'])
+    previous_status = str(product['status'] or '')
+    can_mark_dead = previous_status in {'available', 'waiting_code', 'verifying'}
     changed = False
-    if previous_status != "dead" and can_mark_dead:
-        changed = await update_product_status(product_id, "dead")
+    if previous_status != 'dead' and can_mark_dead:
+        changed = await update_product_status(product_id, 'dead')
     if changed:
-        cleanup_state, removed_files, removed_size = await remove_product_files_without_logout(product)
-        logger.info(
-            "Dead product local files cleanup | product=%s | state=%s | files=%s | size=%s",
-            product_id,
-            cleanup_state,
-            removed_files,
-            removed_size,
-        )
+        cleanup_state, removed_files, removed_size = ('verification_files_preserved', 0, 0)
+        logger.info('Dead product local files cleanup | product=%s | state=%s | files=%s | size=%s', product_id, cleanup_state, removed_files, removed_size)
         await notify_dead_product_to_admins(product, error, context)
-    logger.warning(
-        "Product failed verification | product=%s | phone=%s | old_status=%s | marked_dead=%s | reason=%s | context=%s",
-        product_id,
-        mask_phone(product["phone"]),
-        previous_status or "-",
-        changed,
-        str(error or "unknown"),
-        context,
-    )
+    logger.warning('Product failed verification | product=%s | phone=%s | old_status=%s | marked_dead=%s | reason=%s | context=%s', product_id, mask_phone(product['phone']), previous_status or '-', changed, str(error or 'unknown'), context)
     return changed
 
 
@@ -13179,140 +13165,13 @@ async def admin_scan_confirm(query: CallbackQuery, state: FSMContext):
     )
 
 
-@dp.callback_query(F.data == "admin_scan_start")
+@dp.callback_query(F.data == 'admin_scan_start')
 async def admin_scan_start(query: CallbackQuery, state: FSMContext):
     await ensure_known_user(query)
-    if not is_admin(query.from_user.id): return
-    data = await state.get_data()
-    interval = normalize_scan_interval(data.get("scan_interval"))
-    limit = normalize_scan_limit(data.get("scan_limit"))
-    await safe_callback_answer(query, "Запускаю осторожную проверку.")
-    status_msg = query.message
-    await safe_edit(
-        status_msg,
-        "<b>Глубокая проверка товаров</b>\n\n"
-        "Запускаю осторожную проверку. Не закрывайте бот до завершения.",
-    )
-
-    _countries, _selected_ids, selected_names, available_total, country_label = await get_scan_country_scope(state)
-    effective_limit = available_total if limit <= 0 else min(limit, available_total)
-    if effective_limit <= 0:
-        await safe_edit(
-            status_msg,
-            "<b>Глубокая проверка товаров</b>\n\n"
-            "Нет доступных товаров для проверки.",
-            admin_scan_settings_kb(interval, limit, country_label),
-        )
+    if not is_admin(query.from_user.id):
         return
-
-    products = (
-        await list_available_products_for_countries(selected_names, limit=effective_limit)
-        if selected_names else await list_products(status="available", limit=effective_limit)
-    )
-    total = len(products)
-    success = 0
-    failed_data = {}
-    skipped_data = {}
-    
-    for idx, p in enumerate(products, 1):
-        await safe_edit(
-            status_msg,
-            f"<b>Глубокая проверка товаров</b>\n\n"
-            f"Проверяю: <b>{idx}/{total}</b>\n"
-            f"Товар: <code>#{p['product_id']}</code>\n"
-            f"Успешно: <b>{success}</b>\n"
-            f"Снято: <b>{len(failed_data)}</b>\n"
-            f"Временных ошибок: <b>{len(skipped_data)}</b>\n\n"
-            f"Интервал между товарами: <b>{interval} сек</b>",
-        )
-        try:
-            res = await session_manager.verify_account_alive(p["product_id"])
-            if res.get("alive"):
-                await update_product_info(p["product_id"],
-                    phone=res["phone"],
-                    telegram_id=res["user_id"],
-                    username=res["username"],
-                    first_name=res["first_name"]
-                )
-                success += 1
-            else:
-                error = res.get("error", "Unknown error")
-                if failed_check_requires_removal(error, res):
-                    await mark_product_dead_after_failed_check(
-                        p,
-                        error,
-                        f"Глубокая проверка товаров администратором {query.from_user.id}",
-                    )
-                    failed_data[p["product_id"]] = f"Снят с продажи: {error}"
-                else:
-                    skipped_data[p["product_id"]] = f"Временная ошибка, не снят: {error}"
-        except Exception as exc:
-            skipped_data[p["product_id"]] = str(exc) or type(exc).__name__
-            logger.exception("Deep product scan failed unexpectedly | product=%s", p["product_id"])
-        if idx < total:
-            await asyncio.sleep(interval)
-
-    if skipped_data:
-        retry_products = [p for p in products if p["product_id"] in skipped_data]
-        for retry_idx, p in enumerate(retry_products, 1):
-            await safe_edit(
-                status_msg,
-                f"<b>\u041f\u043e\u0432\u0442\u043e\u0440\u043d\u0430\u044f \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u044b\u0445 \u043e\u0448\u0438\u0431\u043e\u043a</b>\n\n"
-                f"\u041f\u043e\u0432\u0442\u043e\u0440: <b>{retry_idx}/{len(retry_products)}</b>\n"
-                f"\u0422\u043e\u0432\u0430\u0440: <code>#{p['product_id']}</code>\n"
-                f"\u0423\u0441\u043f\u0435\u0448\u043d\u043e: <b>{success}</b>\n"
-                f"\u0421\u043d\u044f\u0442\u043e: <b>{len(failed_data)}</b>\n"
-                f"\u0415\u0449\u0451 \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u044b\u0445: <b>{len(skipped_data)}</b>"
-            )
-            try:
-                res = await session_manager.verify_account_alive(p["product_id"])
-                if res.get("alive"):
-                    await update_product_info(
-                        p["product_id"],
-                        phone=res["phone"],
-                        telegram_id=res["user_id"],
-                        username=res["username"],
-                        first_name=res["first_name"],
-                    )
-                    success += 1
-                    skipped_data.pop(p["product_id"], None)
-                else:
-                    error = res.get("error", "Unknown error")
-                    if failed_check_requires_removal(error, res):
-                        await mark_product_dead_after_failed_check(
-                            p,
-                            error,
-                            f"\u041f\u043e\u0432\u0442\u043e\u0440\u043d\u0430\u044f \u0433\u043b\u0443\u0431\u043e\u043a\u0430\u044f \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0442\u043e\u0432\u0430\u0440\u043e\u0432 \u0430\u0434\u043c\u0438\u043d\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440\u043e\u043c {query.from_user.id}",
-                        )
-                        failed_data[p["product_id"]] = f"\u0421\u043d\u044f\u0442 \u0441 \u043f\u0440\u043e\u0434\u0430\u0436\u0438: {error}"
-                        skipped_data.pop(p["product_id"], None)
-                    else:
-                        skipped_data[p["product_id"]] = f"\u0412\u0440\u0435\u043c\u0435\u043d\u043d\u0430\u044f \u043e\u0448\u0438\u0431\u043a\u0430 \u043f\u043e\u0441\u043b\u0435 \u043f\u043e\u0432\u0442\u043e\u0440\u0430, \u043d\u0435 \u0441\u043d\u044f\u0442: {error}"
-            except Exception as exc:
-                skipped_data[p["product_id"]] = str(exc) or type(exc).__name__
-                logger.exception("Deep product scan retry failed unexpectedly | product=%s", p["product_id"])
-            if retry_idx < len(retry_products):
-                await asyncio.sleep(interval)
-
-    all_errors = {**failed_data, **skipped_data}
-    await state.update_data(last_scan_errors=all_errors, scan_interval=interval, scan_limit=limit, scan_country_ids=sorted(_selected_ids))
-    
-    kb = []
-    if all_errors:
-        kb.append([InlineKeyboardButton(text="Посмотреть ошибки", callback_data="admin_scan_failed_list")])
-    kb.append([InlineKeyboardButton(text="В админку", callback_data="admin_home", icon_custom_emoji_id=BTN_ICON_ADMIN)])
-    
-    await status_msg.edit_text(
-        f"<b>Сканирование завершено</b>\n\n"
-        f"Проверено: <b>{total}</b>\n"
-        f"Успешно: <b>{success}</b>\n"
-        f"Снято с продажи: <b>{len(failed_data)}</b>\n"
-        f"Временных ошибок: <b>{len(skipped_data)}</b>\n"
-        f"Всего ошибок: <b>{len(all_errors)}</b>\n\n"
-        f"Интервал: <b>{interval} сек</b>\n"
-        f"Лимит: <b>{admin_scan_limit_label(limit)}</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)
-    )
+    await safe_callback_answer(query, 'Глубокая проверка временно отключена.', show_alert=True)
+    await safe_edit(query.message, 'Глубокая проверка временно отключена до выяснения массовых заморозок. Используйте одиночную проверку карточки. Файлы аккаунтов сохраняются.')
 
 @dp.callback_query(F.data == "admin_scan_failed_list")
 @dp.callback_query(F.data.startswith("admin_scan_failed_list:"))

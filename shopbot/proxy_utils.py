@@ -136,37 +136,11 @@ def format_proxy_summary(proxy_settings: ProxySettings | None) -> str:
     return "\n".join(lines)
 
 
-def build_telegram_client(
-    session_path,
-    api_id: int,
-    api_hash: str,
-    proxy_settings: ProxySettings | None = None,
-    *,
-    device_model: str = "Desktop",
-    system_version: str = "Windows 11",
-    app_version: str = "7.3.5 x64",
-    lang_code: str = "ru",
-    system_lang_code: str = "ru-RU",
-    receive_updates: bool = True,
-    request_retries: int = 6,
-    connection_retries: int = 6,
-    flood_sleep_threshold: int = 60,
-) -> TelegramClient:
+def build_telegram_client(session_path, api_id: int, api_hash: str, proxy_settings: ProxySettings | None=None, *, device_model: str='Desktop', system_version: str='Windows 11', app_version: str='7.3.5 x64', lang_code: str='ru', system_lang_code: str='ru-RU', receive_updates: bool=True, request_retries: int=6, connection_retries: int=6, flood_sleep_threshold: int=60) -> TelegramClient:
+    from .proxy_policy import require_proxy
+    proxy_settings = require_proxy(proxy_settings)
     proxy = normalize_proxy_settings(proxy_settings)
-    kwargs: dict[str, Any] = {
-        'timeout': 12,
-        'request_retries': request_retries,
-        'connection_retries': connection_retries,
-        'flood_sleep_threshold': flood_sleep_threshold,
-        'retry_delay': 1,
-        'auto_reconnect': False,
-        'device_model': device_model,
-        'system_version': system_version,
-        'app_version': app_version,
-        'lang_code': lang_code,
-        'system_lang_code': system_lang_code,
-        'receive_updates': receive_updates,
-    }
+    kwargs: dict[str, Any] = {'timeout': 12, 'request_retries': request_retries, 'connection_retries': connection_retries, 'flood_sleep_threshold': flood_sleep_threshold, 'retry_delay': 1, 'auto_reconnect': False, 'device_model': device_model, 'system_version': system_version, 'app_version': app_version, 'lang_code': lang_code, 'system_lang_code': system_lang_code, 'receive_updates': receive_updates}
     if proxy:
         if proxy['type'] in {'socks5', 'socks4', 'http'}:
             kwargs['proxy'] = _telethon_proxy_dict(proxy)
@@ -180,37 +154,13 @@ def build_telegram_client(
     return TelegramClient(str(session_path), api_id=api_id, api_hash=api_hash, **kwargs)
 
 
-async def check_proxy_connectivity(
-    api_id: int,
-    api_hash: str,
-    proxy_settings: ProxySettings,
-    *,
-    timeout: int = 20,
-    device_model: str = "Desktop",
-    system_version: str = "Windows 11",
-    app_version: str = "7.3.5 x64",
-    lang_code: str = "ru",
-    system_lang_code: str = "ru-RU",
-) -> dict[str, Any]:
+async def check_proxy_connectivity(api_id: int, api_hash: str, proxy_settings: ProxySettings, *, timeout: int=20, device_model: str='Desktop', system_version: str='Windows 11', app_version: str='7.3.5 x64', lang_code: str='ru', system_lang_code: str='ru-RU') -> dict[str, Any]:
+    from .proxy_policy import require_proxy
+    proxy_settings = require_proxy(proxy_settings)
     proxy = normalize_proxy_settings(proxy_settings)
     if not proxy:
-        raise RuntimeError("Прокси не задан.")
-    client = TelegramClient(
-        MemorySession(),
-        api_id=api_id,
-        api_hash=api_hash,
-        timeout=10,
-        request_retries=6,
-        connection_retries=6,
-        retry_delay=1,
-        auto_reconnect=False,
-        device_model=device_model,
-        system_version=system_version,
-        app_version=app_version,
-        lang_code=lang_code,
-        system_lang_code=system_lang_code,
-        **_proxy_kwargs(proxy),
-    )
+        raise RuntimeError('Прокси не задан.')
+    client = TelegramClient(MemorySession(), api_id=api_id, api_hash=api_hash, timeout=10, request_retries=6, connection_retries=6, retry_delay=1, auto_reconnect=False, device_model=device_model, system_version=system_version, app_version=app_version, lang_code=lang_code, system_lang_code=system_lang_code, **_proxy_kwargs(proxy))
     try:
         try:
             started_at = time.perf_counter()
@@ -218,9 +168,9 @@ async def check_proxy_connectivity(
         except (OSError, ConnectionError, EOFError, asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError) as exc:
             raise RuntimeError(str(exc) or type(exc).__name__) from exc
         if not client.is_connected():
-            raise RuntimeError("Telethon не смог установить соединение через прокси.")
+            raise RuntimeError('Telethon не смог установить соединение через прокси.')
         latency_ms = int((time.perf_counter() - started_at) * 1000)
-        return {"ok": True, "latency_ms": latency_ms}
+        return {'ok': True, 'latency_ms': latency_ms}
     finally:
         try:
             await client.disconnect()
@@ -229,6 +179,8 @@ async def check_proxy_connectivity(
 
 
 def telegram_client_proxy_kwargs(proxy_settings: ProxySettings | None) -> dict[str, Any]:
+    from .proxy_policy import require_proxy
+    proxy_settings = require_proxy(proxy_settings)
     proxy = normalize_proxy_settings(proxy_settings)
     return _proxy_kwargs(proxy) if proxy else {}
 

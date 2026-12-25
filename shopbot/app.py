@@ -4286,6 +4286,7 @@ def _snapshot_session_database(source: Path, target: Path) -> None:
 
 
 async def _save_product_tdata_once(product, tdata_dir: Path, session_file: Path) -> None:
+    from .proxy_utils import telegram_client_proxy_kwargs
     try:
         from opentele2.api import API, UseCurrentSession
         from opentele2.tl import TelegramClient as OpenTeleClient
@@ -4294,28 +4295,27 @@ async def _save_product_tdata_once(product, tdata_dir: Path, session_file: Path)
             from opentele.api import API, UseCurrentSession
             from opentele.tl import TelegramClient as OpenTeleClient
         except ImportError as exc:
-            raise RuntimeError("На сервере не установлена библиотека opentele2/opentele.") from exc
+            raise RuntimeError('На сервере не установлена библиотека opentele2/opentele.') from exc
     if not product_tdata_allowed(product):
         raise RuntimeError(tdata_restriction_reason(product))
-
     client = None
     try:
-        client = OpenTeleClient(str(session_file), api=API.TelegramDesktop)
+        client = OpenTeleClient(str(session_file), api=API.TelegramDesktop, **telegram_client_proxy_kwargs(load_global_proxy()))
         tdesk = await client.ToTDesktop(flag=UseCurrentSession)
         tdata_dir.parent.mkdir(parents=True, exist_ok=True)
         save_result = tdesk.SaveTData(str(tdata_dir))
         if inspect.isawaitable(save_result):
             await save_result
         if not tdata_dir.exists():
-            raise RuntimeError("tdata не была создана конвертером.")
+            raise RuntimeError('tdata не была создана конвертером.')
     finally:
         if client is not None:
             try:
                 await client.disconnect()
             except Exception:
                 pass
-            session = getattr(client, "session", None)
-            close = getattr(session, "close", None)
+            session = getattr(client, 'session', None)
+            close = getattr(session, 'close', None)
             if callable(close):
                 try:
                     result = close()

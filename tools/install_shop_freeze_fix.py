@@ -60,18 +60,55 @@ await run_deep_scan(globals(), query, state)
     for start,end,text in sorted(replacements,reverse=True): lines[start:end]=[text]
     result=''.join(lines); compile(result,'app.py','exec'); return result
 
+def patched_proxy(source,kind):
+    tree=ast.parse(source); lines=source.splitlines(keepends=True); replacements=[]; found=set()
+    targets={'utils':{'build_telegram_client','check_proxy_connectivity','telegram_client_proxy_kwargs'},
+             'refresher':{'_build_client','_opentele_client_options'},'app':{'_save_product_tdata_once'}}[kind]
+    for node in ast.walk(tree):
+        if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) or node.name not in targets: continue
+        found.add(node.name)
+        marker=any(isinstance(n,ast.ImportFrom) and n.module=='proxy_policy' for n in node.body)
+        if kind=='utils' and not marker:
+            prefix=ast.parse('from .proxy_policy import require_proxy\nproxy_settings = require_proxy(proxy_settings)').body
+            node.body=prefix+node.body
+        elif kind=='refresher' and not marker:
+            node.body.insert(0,ast.ImportFrom(module='proxy_policy',level=2,names=[ast.alias(name='require_proxy')]))
+            for index,statement in enumerate(node.body):
+                if isinstance(statement,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='proxy_settings' for t in statement.targets):
+                    node.body.insert(index+1,ast.parse('proxy_settings = require_proxy(proxy_settings)').body[0]); break
+            else: raise ValueError('Unsupported proxy assignment in refresher')
+        elif kind=='app':
+            if not any(isinstance(n,ast.ImportFrom) and n.module=='proxy_utils' for n in node.body):
+                node.body.insert(0,ast.ImportFrom(module='proxy_utils',level=1,names=[ast.alias(name='telegram_client_proxy_kwargs')]))
+            for call in ast.walk(node):
+                if isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=='OpenTeleClient':
+                    if not any(k.arg is None and isinstance(k.value,ast.Call) and isinstance(k.value.func,ast.Name) and k.value.func.id=='telegram_client_proxy_kwargs' for k in call.keywords):
+                        call.keywords.append(ast.keyword(arg=None,value=ast.parse('telegram_client_proxy_kwargs(load_global_proxy())',mode='eval').body))
+        start=min([node.lineno]+[d.lineno for d in node.decorator_list])-1
+        end=node.end_lineno
+        ast.fix_missing_locations(node)
+        indent='    ' if kind=='refresher' else ''
+        text='\n'.join(indent+line if line else '' for line in ast.unparse(node).splitlines())+'\n'
+        replacements.append((start,end,text))
+    if found!=targets: raise ValueError('Unsupported proxy hooks: '+str(targets-found))
+    for start,end,text in sorted(replacements,reverse=True): lines[start:end]=[text]
+    result=''.join(lines); compile(result,'proxy-patch','exec'); return result
+
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('shops',nargs='+'); parser.add_argument('--check',action='store_true')
     args=parser.parse_args()
     helper=(Path(__file__).resolve().parent.parent/'shopbot'/'freeze_check.py').read_text(encoding='utf-8')
     scanner=(Path(__file__).resolve().parent.parent/'shopbot'/'shop_scan.py').read_text(encoding='utf-8')
+    policy=(Path(__file__).resolve().parent.parent/'shopbot'/'proxy_policy.py').read_text(encoding='utf-8')
     plans=[]
     for directory in args.shops:
         target=Path(directory).resolve()/'shopbot'/'session_flow.py'
         result=patched(target.read_text(encoding='utf-8-sig'))
         plans.append((target,result))
         app=target.with_name('app.py')
-        plans.append((app,patched_app(app.read_text(encoding='utf-8-sig'))))
+        plans.append((app,patched_proxy(patched_app(app.read_text(encoding='utf-8-sig')),'app')))
+        for path,kind in ((target.with_name('proxy_utils.py'),'utils'),(target.parent/'resell'/'refresher.py','refresher')):
+            plans.append((path,patched_proxy(path.read_text(encoding='utf-8-sig'),kind)))
     for target,result in plans:
         if not args.check:
             backup=target.with_name(target.name+'.freeze-backup-'+datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f'))
@@ -80,6 +117,7 @@ def main():
             if target.name=='session_flow.py':
                 outputs.insert(0,(target.with_name('freeze_check.py'),helper))
                 outputs.insert(0,(target.with_name('shop_scan.py'),scanner))
+                outputs.insert(0,(target.with_name('proxy_policy.py'),policy))
             for destination,content in outputs:
                 temporary=destination.with_name(destination.name+'.freeze-tmp')
                 try:

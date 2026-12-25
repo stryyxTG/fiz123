@@ -591,54 +591,19 @@ class SessionRefresher:
         }
         return api_id, api_hash, profile
 
-    def _build_client(
-        self,
-        session_path: str,
-        device_profile: dict | None = None,
-        *,
-        api_id: int | None = None,
-        api_hash: str | None = None,
-    ) -> TelegramClient:
-        # Keep language English on every client. Source sessions may reuse the
-        # uploaded JSON API/device identity; replacement sessions use our managed profile.
-        options = {
-            "device_model": "Desktop",
-            "system_version": "Windows 11",
-            "app_version": "7.3.5 x64",
-            "lang_code": "en",
-            "system_lang_code": "en-US",
-            "receive_updates": False,
-        }
+    def _build_client(self, session_path: str, device_profile: dict | None=None, *, api_id: int | None=None, api_hash: str | None=None) -> TelegramClient:
+        from ..proxy_policy import require_proxy
+        options = {'device_model': 'Desktop', 'system_version': 'Windows 11', 'app_version': '7.3.5 x64', 'lang_code': 'en', 'system_lang_code': 'en-US', 'receive_updates': False}
         options.update(self.client_options)
         if device_profile:
-            options.update(
-                {
-                    "device_model": str(device_profile.get("device_model") or options["device_model"]),
-                    "system_version": str(device_profile.get("system_version") or options["system_version"]),
-                    "app_version": str(device_profile.get("app_version") or options["app_version"]),
-                    "lang_code": "en",
-                    "system_lang_code": "en-US",
-                    "receive_updates": False,
-                }
-            )
+            options.update({'device_model': str(device_profile.get('device_model') or options['device_model']), 'system_version': str(device_profile.get('system_version') or options['system_version']), 'app_version': str(device_profile.get('app_version') or options['app_version']), 'lang_code': 'en', 'system_lang_code': 'en-US', 'receive_updates': False})
         client_api_id = int(api_id or self.api_id)
         client_api_hash = str(api_hash or self.api_hash)
         proxy_settings = self._current_proxy_settings()
+        proxy_settings = require_proxy(proxy_settings)
         if proxy_settings:
             from shopbot.proxy_utils import build_telegram_client
-
-            client = build_telegram_client(
-                session_path,
-                client_api_id,
-                client_api_hash,
-                proxy_settings,
-                device_model=str(options.get("device_model", "Desktop")),
-                system_version=str(options.get("system_version", "Windows 11")),
-                app_version=str(options.get("app_version", "7.3.5 x64")),
-                lang_code="en",
-                system_lang_code="en-US",
-                receive_updates=False,
-            )
+            client = build_telegram_client(session_path, client_api_id, client_api_hash, proxy_settings, device_model=str(options.get('device_model', 'Desktop')), system_version=str(options.get('system_version', 'Windows 11')), app_version=str(options.get('app_version', '7.3.5 x64')), lang_code='en', system_lang_code='en-US', receive_updates=False)
         else:
             client = TelegramClient(session_path, client_api_id, client_api_hash, **options)
         self._apply_official_lang_pack(client, client_api_id)
@@ -654,17 +619,12 @@ class SessionRefresher:
             init_request.lang_pack = "tdesktop"
 
     def _opentele_client_options(self) -> dict:
-        options = {
-            "timeout": 12,
-            "request_retries": 6,
-            "connection_retries": 6,
-            "retry_delay": 1,
-            "auto_reconnect": True,
-        }
+        from ..proxy_policy import require_proxy
+        options = {'timeout': 12, 'request_retries': 6, 'connection_retries': 6, 'retry_delay': 1, 'auto_reconnect': True}
         proxy_settings = self._current_proxy_settings()
+        proxy_settings = require_proxy(proxy_settings)
         if proxy_settings:
             from shopbot.proxy_utils import telegram_client_proxy_kwargs
-
             options.update(telegram_client_proxy_kwargs(proxy_settings))
         return options
 

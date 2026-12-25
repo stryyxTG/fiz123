@@ -328,3 +328,29 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         await app.callback(q,State())
         self.assertTrue(db.get(a['id'])['code_at'])
         self.assertTrue(any(e['action']=='code' and e['status']=='success' for e in db.pending_audit()))
+
+    async def test_scan_reports_freeze_date_in_message_and_audit(self):
+        from datetime import datetime, timezone
+        self.account(owner=None)
+        stamp=int(datetime(2026,12,25,0,0,tzinfo=timezone.utc).timestamp())
+        app.manager.verify_session_file_alive.return_value={'alive':False,'fatal':True,'freeze_status':'frozen','freeze_since':stamp}
+        q=self.query('scan'); await app.callback(q,State())
+        self.assertIn('Заморожены: 1',q.message.edit_text.call_args.args[0])
+        self.assertIn('25.12.2026 05:00:00 (UTC+5)',q.message.answer.call_args.args[0])
+        event=next(e for e in db.pending_audit() if e['action']=='scan')
+        self.assertEqual(json.loads(event['details'])['freeze_since'],stamp)
+
+    async def test_unknown_freeze_status_is_not_counted_as_confirmed_alive(self):
+        self.account(owner=None)
+        app.manager.verify_session_file_alive.return_value={'alive':True,'freeze_status':'unknown'}
+        q=self.query('scan'); await app.callback(q,State())
+        text=q.message.edit_text.call_args.args[0]
+        self.assertIn('Живые: 0',text)
+        self.assertIn('Мороз не проверен: 1',text)
+
+    async def test_frozen_import_shows_date_without_saving_session(self):
+        path=self.root/'upload.session'; path.write_bytes(b'test')
+        app.manager.verify_session_file_alive.return_value={'alive':False,'freeze_status':'frozen'}
+        result=await app.import_session(path,self.msg().from_user)
+        self.assertIn('Telegram не сообщил дату',result)
+        self.assertFalse(db.listing())

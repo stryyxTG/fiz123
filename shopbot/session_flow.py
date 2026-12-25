@@ -135,6 +135,20 @@ def _is_frozen_rpc_error(exc: Exception) -> bool:
 
 
 
+def format_freeze_error(result: dict) -> str:
+    """Use Telegram's freeze timestamp, never the time our checker detected it."""
+    raw = result.get('freeze_since')
+    try:
+        stamp = float(raw)
+        if stamp <= 0:
+            raise ValueError('Missing timestamp')
+        date = datetime.fromtimestamp(stamp, timezone(timedelta(hours=5))).strftime('%d.%m.%Y %H:%M:%S')
+        date += ' (UTC+5)'
+    except (TypeError, ValueError, OverflowError, OSError):
+        date = 'Telegram не сообщил дату'
+    return 'Аккаунт заморожен Telegram.\nДата заморозки: ' + date
+
+
 class ShopSessionManager:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -941,6 +955,7 @@ class ShopSessionManager:
         result = {"alive": False, "fatal": fatal, "error": error, "error_type": class_name}
         if frozen:
             result["freeze_status"] = "frozen"
+            result['error'] = format_freeze_error(result)
         return result
 
     async def _check_account_freeze_status(self, client) -> dict:
@@ -954,20 +969,24 @@ class ShopSessionManager:
             config = config if isinstance(config, dict) else {}
             frozen_since = config.get("freeze_since_date") or 0
             if frozen_since:
-                return {
+                payload = {
                     "freeze_status": "frozen",
                     "freeze_since": frozen_since,
                     "freeze_until": config.get("freeze_until_date"),
                     "freeze_appeal_url": config.get("freeze_appeal_url"),
                     "error": "\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u0437\u0430\u043c\u043e\u0440\u043e\u0436\u0435\u043d Telegram",
                 }
+                payload['error'] = format_freeze_error(payload)
+                return payload
             return {"freeze_status": "active"}
         except Exception as exc:
             if _is_frozen_rpc_error(exc):
-                return {
+                payload = {
                     "freeze_status": "frozen",
                     "error": f"\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u0437\u0430\u043c\u043e\u0440\u043e\u0436\u0435\u043d Telegram ({type(exc).__name__}): {str(exc).strip() or type(exc).__name__}",
                 }
+                payload['error'] = format_freeze_error(payload)
+                return payload
             logger.info(
                 "Freeze status check skipped | error_type=%s | error=%s",
                 type(exc).__name__,

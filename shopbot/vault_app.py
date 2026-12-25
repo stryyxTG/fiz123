@@ -23,7 +23,7 @@ from . import vault_db as db
 from .vault_audit import record, watcher as audit_watcher
 from .vault_config import load_settings
 from .paths import DATA_DIR, RUNTIME_DIR
-from .session_flow import ShopSessionManager
+from .session_flow import ShopSessionManager, format_freeze_error
 from .session_metadata import load_session_metadata, write_session_metadata
 from .proxy_store import load_global_proxy, save_global_proxy
 from .proxy_utils import parse_proxy_input, format_proxy_summary
@@ -353,14 +353,25 @@ async def callback(q, state: FSMContext):
             await screen(q,'Проверяю номера…')
             accounts=db.listing()+db.listing('history'); sem=asyncio.Semaphore(5)
             async def check(a):
-                if a['terminated_at']: return 'ended'
+                if a['terminated_at']: return {'status':'ended'}
                 async with sem:
                     result=await manager.verify_session_file_alive(a['session_path'])
-                return 'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')
+                if result.get('freeze_status') == 'frozen':
+                    return {'status':'frozen', 'freeze_since':result.get('freeze_since'),
+                            'freeze_date':format_freeze_error(result)}
+                if result.get('alive') and result.get('freeze_status') == 'unknown':
+                    return {'status':'unknown'}
+                return {'status':'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')}
             results=await asyncio.gather(*(check(a) for a in accounts))
             for item, result in zip(accounts, results):
-                record(q.from_user, 'scan', 'completed', item, result=result)
-            await screen(q,f'Живые: {results.count("alive")}\nНевалидные: {results.count("invalid")}\nОшибки/нужна повторная проверка: {results.count("network")}\nЗавершены: {results.count("ended")}',admin_kb())
+                details = {key:value for key,value in result.items() if key != 'status'}
+                record(q.from_user, 'scan', 'completed', item, result=result['status'], **details)
+            statuses = [r['status'] for r in results]
+            await screen(q,f'Живые: {statuses.count("alive")}\nЗаморожены: {statuses.count("frozen")}\nМороз не проверен: {statuses.count("unknown")}\nНевалидные: {statuses.count("invalid")}\nОшибки/нужна повторная проверка: {statuses.count("network")}\nЗавершены: {statuses.count("ended")}',admin_kb())
+            frozen_lines = [f'+{item["phone"]}\n{result["freeze_date"]}'
+                            for item,result in zip(accounts,results) if result['status']=='frozen']
+            for offset in range(0,len(frozen_lines),10):
+                await q.message.answer('\n\n'.join(frozen_lines[offset:offset+10]))
     except Exception as exc:
         record(q.from_user, verb if verb in user_actions else 'button', 'error', a, error_type=type(exc).__name__)
         logging.exception('Vault action failed: %s',verb)
@@ -369,8 +380,12 @@ async def callback(q, state: FSMContext):
 async def import_session(path, actor=None):
     result=await manager.verify_session_file_alive(path)
     if not result.get('alive'):
-        if actor: record(actor, 'account_import', 'invalid')
-        return f'{path.name}: не принят — {result.get("error","ошибка проверки")}'
+        frozen = result.get('freeze_status') == 'frozen'
+        error = format_freeze_error(result) if frozen else result.get('error','ошибка проверки')
+        if actor:
+            details = {'freeze_since':result.get('freeze_since'), 'freeze_date':error} if frozen else {}
+            record(actor, 'account_import', 'invalid', **details)
+        return f'{path.name}: не принят — {error}'
     actual=Path(result.get('session_path') or path)
     phone=result.get('phone')
     destination=FILES/(uuid.uuid4().hex+'.session')
@@ -386,7 +401,8 @@ async def import_session(path, actor=None):
     if actor:
         added = next(item for item in db.listing() if item['session_path'] == str(destination))
         record(actor, 'account_import', account=added)
-    return f'{phone}: добавлен'
+    note = ' (статус заморозки не удалось проверить)' if result.get('freeze_status') == 'unknown' else ''
+    return f'{phone}: добавлен{note}'
 
 def extract_upload(target, batch):
     with zipfile.ZipFile(target) as z:

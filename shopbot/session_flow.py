@@ -958,42 +958,11 @@ class ShopSessionManager:
         return result
 
     async def _check_account_freeze_status(self, client) -> dict:
-        """Detect Telegram's account-freeze flag without treating transient failures as fatal."""
-        try:
-            result = await self._run_once(client(functions.help.GetAppConfigRequest(hash=0)))
-            if isinstance(result, types.help.AppConfigNotModified):
-                return {"freeze_status": "unknown"}
-
-            config = _decode_telegram_json(getattr(result, "config", None))
-            config = config if isinstance(config, dict) else {}
-            frozen_since = config.get("freeze_since_date") or 0
-            if frozen_since:
-                payload = {
-                    "freeze_status": "frozen",
-                    "freeze_since": frozen_since,
-                    "freeze_until": config.get("freeze_until_date"),
-                    "freeze_appeal_url": config.get("freeze_appeal_url"),
-                    "error": "\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u0437\u0430\u043c\u043e\u0440\u043e\u0436\u0435\u043d Telegram",
-                }
-                payload['error'] = format_freeze_error(payload)
-                return payload
-            return {"freeze_status": "active"}
-        except Exception as exc:
-            if _is_frozen_rpc_error(exc):
-                payload = {
-                    "freeze_status": "frozen",
-                    "error": f"\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u0437\u0430\u043c\u043e\u0440\u043e\u0436\u0435\u043d Telegram ({type(exc).__name__}): {str(exc).strip() or type(exc).__name__}",
-                }
-                payload['error'] = format_freeze_error(payload)
-                return payload
-            logger.info(
-                "Freeze status check skipped | error_type=%s | error=%s",
-                type(exc).__name__,
-                _mask_digits_in_text(str(exc), limit=120),
-            )
-            return {"freeze_status": "unknown"}
+        from .freeze_check import check_freeze
+        return await check_freeze(self, client)
 
     async def _verify_account_alive_once(self, product_id: int, stored_session_file: Path) -> dict:
+        from .freeze_check import finish_check
         session_file = stored_session_file
         proxy_settings = load_global_proxy()
         client = None
@@ -1003,48 +972,25 @@ class ShopSessionManager:
             client = self._build_client(session_file, proxy_settings, metadata)
             await self._connect_with_backoff(client, max_retries=6)
             if not await self._run_once(client.is_user_authorized()):
-                return {"alive": False, "fatal": True, "error": "\u0422\u043e\u0432\u0430\u0440 \u043d\u0435 \u0430\u0432\u0442\u043e\u0440\u0438\u0437\u043e\u0432\u0430\u043d", "session_path": str(session_file)}
-
+                return finish_check({'alive': False, 'fatal': True, 'error': 'Товар не авторизован', 'session_path': str(session_file)}, locals().get('me'))
             me = await self._run_once(client.get_me())
             if me is None:
-                return {"alive": False, "fatal": False, "error": "Telegram \u043d\u0435 \u0432\u0435\u0440\u043d\u0443\u043b \u0434\u0430\u043d\u043d\u044b\u0435 \u043f\u0440\u043e\u0444\u0438\u043b\u044f", "session_path": str(session_file)}
+                return finish_check({'alive': False, 'fatal': False, 'error': 'Telegram не вернул данные профиля', 'session_path': str(session_file)}, locals().get('me'))
             freeze = await self._check_account_freeze_status(client)
-            if freeze.get("freeze_status") == "frozen":
-                return {"alive": False, "fatal": True, "session_path": str(session_file), **freeze}
-
+            if freeze.get('freeze_status') == 'frozen':
+                return finish_check({'alive': False, 'fatal': True, 'session_path': str(session_file), **freeze}, locals().get('me'))
             if session_file != stored_session_file:
                 try:
                     await update_product_session_path(product_id, str(session_file))
-                    logger.info(
-                        "Product session path normalized | product=%s | old=%s | new=%s",
-                        product_id,
-                        stored_session_file.name,
-                        session_file.name,
-                    )
+                    logger.info('Product session path normalized | product=%s | old=%s | new=%s', product_id, stored_session_file.name, session_file.name)
                 except Exception:
-                    logger.exception("Could not save normalized product session path | product=%s", product_id)
-
-            return {
-                "alive": True,
-                "fatal": False,
-                "session_path": str(session_file),
-                "user_id": me.id,
-                "phone": me.phone or "",
-                "username": me.username or "",
-                "first_name": me.first_name or "User",
-                "freeze_status": freeze.get("freeze_status", "unknown"),
-            }
+                    logger.exception('Could not save normalized product session path | product=%s', product_id)
+            return finish_check({'alive': True, 'fatal': False, 'session_path': str(session_file), 'user_id': me.id, 'phone': me.phone or '', 'username': me.username or '', 'first_name': me.first_name or 'User', 'freeze_status': freeze.get('freeze_status', 'unknown')}, locals().get('me'))
         except Exception as exc:
-            logger.warning(
-                "Product session verification failed | product=%s | file=%s | error_type=%s | error=%s",
-                product_id,
-                session_file.name if session_file else "-",
-                type(exc).__name__,
-                _mask_digits_in_text(str(exc), limit=160),
-            )
+            logger.warning('Product session verification failed | product=%s | file=%s | error_type=%s | error=%s', product_id, session_file.name if session_file else '-', type(exc).__name__, _mask_digits_in_text(str(exc), limit=160))
             result = self._verification_exception_result(exc)
-            result.setdefault("session_path", str(session_file))
-            return result
+            result.setdefault('session_path', str(session_file))
+            return finish_check(result, locals().get('me'))
         finally:
             if client is not None:
                 try:
@@ -1085,48 +1031,33 @@ class ShopSessionManager:
             return last_result or {"alive": False, "fatal": False, "error": "\u0412\u0440\u0435\u043c\u0435\u043d\u043d\u0430\u044f \u043e\u0448\u0438\u0431\u043a\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438"}
 
 
-    async def _verify_session_file_alive_once(self, session_file: Path, *, use_proxy: bool = True, proxy_scope: str = "shop") -> dict:
-        proxy_settings = load_workout_proxy() if use_proxy and proxy_scope == "workout" else (load_global_proxy() if use_proxy else None)
+    async def _verify_session_file_alive_once(self, session_file: Path, *, use_proxy: bool=True, proxy_scope: str='shop') -> dict:
+        from .freeze_check import finish_check
+        proxy_settings = load_workout_proxy() if use_proxy and proxy_scope == 'workout' else load_global_proxy() if use_proxy else None
         client = None
         try:
             metadata = self._load_client_metadata(session_file)
             client = self._build_client(session_file, proxy_settings, metadata)
             await self._connect_with_backoff(client, max_retries=6)
             if not await self._run_once(client.is_user_authorized()):
-                return {"alive": False, "fatal": True, "error": "\u0422\u043e\u0432\u0430\u0440 \u043d\u0435 \u0430\u0432\u0442\u043e\u0440\u0438\u0437\u043e\u0432\u0430\u043d", "session_path": str(session_file)}
-
-            if proxy_scope == "workout":
+                return finish_check({'alive': False, 'fatal': True, 'error': 'Товар не авторизован', 'session_path': str(session_file)}, locals().get('me'))
+            if proxy_scope == 'workout':
                 with contextlib.suppress(Exception):
                     await self._run_once(client(functions.account.UpdateStatusRequest(offline=False)), timeout=8)
                 with contextlib.suppress(Exception):
                     await self._run_once(client.get_dialogs(limit=10), timeout=8)
-
             me = await self._run_once(client.get_me())
             if me is None:
-                return {"alive": False, "fatal": False, "error": "Telegram \u043d\u0435 \u0432\u0435\u0440\u043d\u0443\u043b \u0434\u0430\u043d\u043d\u044b\u0435 \u043f\u0440\u043e\u0444\u0438\u043b\u044f", "session_path": str(session_file)}
+                return finish_check({'alive': False, 'fatal': False, 'error': 'Telegram не вернул данные профиля', 'session_path': str(session_file)}, locals().get('me'))
             freeze = await self._check_account_freeze_status(client)
-            if freeze.get("freeze_status") == "frozen":
-                return {"alive": False, "fatal": True, "session_path": str(session_file), **freeze}
-            return {
-                "alive": True,
-                "fatal": False,
-                "session_path": str(session_file),
-                "user_id": me.id,
-                "phone": me.phone or "",
-                "username": me.username or "",
-                "first_name": me.first_name or "User",
-                "freeze_status": freeze.get("freeze_status", "unknown"),
-            }
+            if freeze.get('freeze_status') == 'frozen':
+                return finish_check({'alive': False, 'fatal': True, 'session_path': str(session_file), **freeze}, locals().get('me'))
+            return finish_check({'alive': True, 'fatal': False, 'session_path': str(session_file), 'user_id': me.id, 'phone': me.phone or '', 'username': me.username or '', 'first_name': me.first_name or 'User', 'freeze_status': freeze.get('freeze_status', 'unknown')}, locals().get('me'))
         except Exception as exc:
-            logger.warning(
-                "Uploaded session verification failed | file=%s | error_type=%s | error=%s",
-                session_file.name,
-                type(exc).__name__,
-                _mask_digits_in_text(str(exc), limit=160),
-            )
+            logger.warning('Uploaded session verification failed | file=%s | error_type=%s | error=%s', session_file.name, type(exc).__name__, _mask_digits_in_text(str(exc), limit=160))
             result = self._verification_exception_result(exc)
-            result.setdefault("session_path", str(session_file))
-            return result
+            result.setdefault('session_path', str(session_file))
+            return finish_check(result, locals().get('me'))
         finally:
             try:
                 if client is not None:

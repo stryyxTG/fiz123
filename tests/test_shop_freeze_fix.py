@@ -3,12 +3,12 @@ import runpy
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from shopbot.freeze_check import check_freeze,finish_check
 
 
 class ShopFreezeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_deep_scan_is_blocked_without_touching_accounts(self):
+    async def test_deep_scan_delegates_to_enabled_scanner_and_preserves_files(self):
         root=Path(__file__).resolve().parent.parent
         script=runpy.run_path(str(root/'tools/install_shop_freeze_fix.py'))
         source=(root/'shopbot/app.py').read_text(encoding='utf-8')
@@ -17,11 +17,12 @@ class ShopFreezeTests(unittest.IsolatedAsyncioTestCase):
         nodes={n.name:n for n in ast.parse(patched).body if isinstance(n,ast.AsyncFunctionDef)}
         scan=nodes['admin_scan_start']; scan.decorator_list=[]
         module=ast.Module(body=[scan],type_ignores=[])
-        namespace={'ensure_known_user':AsyncMock(),'is_admin':lambda uid:True,'safe_callback_answer':AsyncMock(),'safe_edit':AsyncMock(),
+        namespace={'__name__':'shopbot.app','__package__':'shopbot','ensure_known_user':AsyncMock(),'is_admin':lambda uid:True,'safe_callback_answer':AsyncMock(),'safe_edit':AsyncMock(),
                    'CallbackQuery':object,'FSMContext':object}
         exec(compile(ast.fix_missing_locations(module),'test','exec'),namespace)
-        await namespace['admin_scan_start'](NS(from_user=NS(id=1),message=object()),object())
-        self.assertIn('отключена',namespace['safe_edit'].call_args.args[1])
+        with patch('shopbot.shop_scan.run_deep_scan',new_callable=AsyncMock) as run:
+            await namespace['admin_scan_start'](NS(from_user=NS(id=1),message=object()),object())
+            run.assert_awaited_once()
         cleanup=nodes['mark_product_dead_after_failed_check']
         self.assertFalse(any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='remove_product_files_without_logout' for n in ast.walk(cleanup)))
 

@@ -13167,11 +13167,8 @@ async def admin_scan_confirm(query: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == 'admin_scan_start')
 async def admin_scan_start(query: CallbackQuery, state: FSMContext):
-    await ensure_known_user(query)
-    if not is_admin(query.from_user.id):
-        return
-    await safe_callback_answer(query, 'Глубокая проверка временно отключена.', show_alert=True)
-    await safe_edit(query.message, 'Глубокая проверка временно отключена до выяснения массовых заморозок. Используйте одиночную проверку карточки. Файлы аккаунтов сохраняются.')
+    from .shop_scan import run_deep_scan
+    await run_deep_scan(globals(), query, state)
 
 @dp.callback_query(F.data == "admin_scan_failed_list")
 @dp.callback_query(F.data.startswith("admin_scan_failed_list:"))

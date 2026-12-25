@@ -6,6 +6,18 @@ from telethon import functions, types
 
 logger = logging.getLogger(__name__)
 
+def validate_identity(result, expected):
+    result=dict(result)
+    actual_id=result.get('user_id')
+    actual_phone=''.join(c for c in str(result.get('phone') or '') if c.isdigit())
+    expected_phone=''.join(c for c in str(expected.get('phone') or '') if c.isdigit())
+    expected_id=expected.get('telegram_id')
+    mismatch=(actual_id is not None and expected_id not in (None,'',0) and str(actual_id)!=str(expected_id)) or (actual_phone and expected_phone and actual_phone!=expected_phone)
+    if mismatch:
+        result.update(alive=False,fatal=False,observed_freeze_status=result.get('freeze_status'),freeze_status='unknown',identity_mismatch=True,
+                      error='Номер или Telegram ID сессии не совпадает с карточкой. Товар не изменён; проверьте привязку session-файла.')
+    return result
+
 def decode(value):
     if isinstance(value, types.JsonObject): return {v.key:decode(v.value) for v in value.value}
     if isinstance(value, types.JsonArray): return [decode(v) for v in value.value]
@@ -35,7 +47,7 @@ async def check_freeze(manager,client):
             if stamp: datetime.fromtimestamp(stamp,timezone.utc)
         except (TypeError,ValueError,OverflowError,OSError): return {'freeze_status':'unknown'}
         if not stamp: return {'freeze_status':'active'}
-        result={'freeze_status':'frozen','freeze_since':int(stamp),'freeze_until':config.get('freeze_until_date'),
+        result={'freeze_status':'frozen','freeze_source':'app_config','freeze_since':int(stamp),'freeze_until':config.get('freeze_until_date'),
                 'freeze_appeal_url':config.get('freeze_appeal_url')}
         result['error']=freeze_error(result)
         return result

@@ -48,10 +48,8 @@ def patched_app(source):
     if not {'admin_scan_start','mark_product_dead_after_failed_check'}.issubset(methods):
         raise ValueError('Unsupported shop app.py: safety hooks not found')
     scan=methods['admin_scan_start']
-    scan.body=ast.parse('''await ensure_known_user(query)
-if not is_admin(query.from_user.id): return
-await safe_callback_answer(query, "Глубокая проверка временно отключена.", show_alert=True)
-await safe_edit(query.message, "Глубокая проверка временно отключена до выяснения массовых заморозок. Используйте одиночную проверку карточки. Файлы аккаунтов сохраняются.")
+    scan.body=ast.parse('''from .shop_scan import run_deep_scan
+await run_deep_scan(globals(), query, state)
 ''').body
     cleanup=methods['mark_product_dead_after_failed_check']
     PreserveFiles().visit(cleanup)
@@ -66,6 +64,7 @@ def main():
     parser=argparse.ArgumentParser(); parser.add_argument('shops',nargs='+'); parser.add_argument('--check',action='store_true')
     args=parser.parse_args()
     helper=(Path(__file__).resolve().parent.parent/'shopbot'/'freeze_check.py').read_text(encoding='utf-8')
+    scanner=(Path(__file__).resolve().parent.parent/'shopbot'/'shop_scan.py').read_text(encoding='utf-8')
     plans=[]
     for directory in args.shops:
         target=Path(directory).resolve()/'shopbot'/'session_flow.py'
@@ -78,7 +77,9 @@ def main():
             backup=target.with_name(target.name+'.freeze-backup-'+datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f'))
             shutil.copy2(target,backup)
             outputs=[(target,result)]
-            if target.name=='session_flow.py': outputs.insert(0,(target.with_name('freeze_check.py'),helper))
+            if target.name=='session_flow.py':
+                outputs.insert(0,(target.with_name('freeze_check.py'),helper))
+                outputs.insert(0,(target.with_name('shop_scan.py'),scanner))
             for destination,content in outputs:
                 temporary=destination.with_name(destination.name+'.freeze-tmp')
                 try:

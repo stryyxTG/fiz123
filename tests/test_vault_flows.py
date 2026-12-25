@@ -4,11 +4,13 @@ import json
 import tempfile
 import unittest
 import zipfile
+import uuid
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 from shopbot import vault_app as app, vault_db as db
+from shopbot import session_guard as guards
 
 
 class State:
@@ -29,6 +31,8 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
             patch.object(db, 'DB_PATH', self.root/'vault.db'),
             patch.object(app, 'FILES', self.root/'sessions'),
             patch.object(app, 'RUNTIME_DIR', self.root),
+            patch.object(guards, 'LOCK_DIR', self.root/'locks'),
+            patch.object(app, 'scan_lock', asyncio.Lock()),
             patch.object(app, 'settings', NS(admin_ids={1},api_id=2040,api_hash='test')),
             patch.object(app, 'manager', NS(cleanup=AsyncMock(),
                 verify_session_file_alive=AsyncMock(return_value={'alive':True,'phone':'79990000000'}),
@@ -52,10 +56,20 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         return NS(from_user=NS(id=uid),data=action,message=self.msg(uid),answer=AsyncMock())
 
     def account(self, owner=2):
-        source=self.root/'source.session'; source.write_bytes(b'session')
-        source.with_suffix('.json').write_text(json.dumps({'api_id':2040,'api_hash':'test'}))
+        source=self.root/'source.session'; self.make_session(source)
+        source.with_suffix('.json').write_text(json.dumps({'api_id':2040,'api_hash':'test','user_id':42}))
         db.add('79990000000', source)
         return db.allocate(owner) if owner else db.get(db.listing()[0]['id'])
+
+    def make_session(self,path):
+        from telethon.sessions import SQLiteSession
+        from telethon.crypto import AuthKey
+        base=path.parent/uuid.uuid4().hex
+        session=SQLiteSession(str(base))
+        session.set_dc(2,'149.154.167.51',443)
+        session.auth_key=AuthKey(bytes(range(256)))
+        session.save(); session.close()
+        Path(str(base)+'.session').replace(path)
 
     async def test_middleware_permanent_password_and_existing_access(self):
         handler=AsyncMock(); password=db.current_password(); m=self.msg(2,password)
@@ -128,7 +142,7 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         async def capture(file):
             with zipfile.ZipFile(file.path) as z:
                 self.assertEqual(set(z.namelist()),{'79990000000.session','79990000000.json'})
-                self.assertEqual(z.read('79990000000.session'),b'session')
+                self.assertTrue(z.read('79990000000.session').startswith(b'SQLite format 3'))
                 self.assertEqual(json.loads(z.read('79990000000.json'))['api_id'],2040)
         q.message.answer_document.side_effect=capture
         await app.callback(q,State()); self.assertTrue(db.get(a['id'])['session_at'])
@@ -156,13 +170,13 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(db.get(a['id'])['terminated_at'])
 
     async def test_import_duplicate_leaves_no_orphan_files(self):
-        source=self.root/'upload.session'; source.write_bytes(b'test')
+        source=self.root/'upload.session'; self.make_session(source)
         await app.import_session(source); await app.import_session(source)
         self.assertEqual(len(db.listing()),1)
         self.assertEqual(len(list(app.FILES.iterdir())),2)
 
     async def test_invalid_import_is_rejected_without_copy(self):
-        source=self.root/'upload.session'; source.write_bytes(b'test')
+        source=self.root/'upload.session'; self.make_session(source)
         app.manager.verify_session_file_alive.return_value={'alive':False,'fatal':False,'error':'network'}
         result=await app.import_session(source)
         self.assertIn('не принят',result); self.assertFalse(db.listing())
@@ -192,7 +206,7 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(folder.exists())
 
     async def test_finishing_uppercase_session_imports_it(self):
-        folder=self.root/'upload'; folder.mkdir(); (folder/'a.SESSION').write_bytes(b'test')
+        folder=self.root/'upload'; folder.mkdir(); self.make_session(folder/'a.SESSION')
         await app.callback(self.query('files_done'),State(app.Flow.files.state,folder=str(folder)))
         self.assertEqual(len(db.listing()),1)
 
@@ -218,10 +232,7 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tdata_uses_snapshot_and_contains_desktop_files(self):
         a=self.account()
-        import sqlite3
-        source=Path(a['session_path']); source.unlink()
-        connection=sqlite3.connect(source)
-        connection.execute('CREATE TABLE sessions (id INTEGER)'); connection.commit(); connection.close()
+        source=Path(a['session_path'])
         client=NS(ToTDesktop=AsyncMock(),disconnect=AsyncMock(),session=NS(close=lambda:None))
         def save(folder):
             path=Path(folder); path.mkdir(); (path/'key_data').write_bytes(b'desktop')
@@ -229,6 +240,9 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         def factory(path,**kwargs):
             self.assertNotEqual(Path(path),source)
             self.assertTrue(Path(path).exists())
+            self.assertEqual(kwargs['api_id'],2040)
+            self.assertEqual(kwargs['api_hash'],'test')
+            self.assertFalse(kwargs['auto_post_login'])
             return client
         modules={'opentele2.api':NS(API=NS(TelegramDesktop=object()),UseCurrentSession=object()),
                  'opentele2.tl':NS(TelegramClient=factory)}
@@ -239,6 +253,7 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(z.namelist(),['tdata/key_data'])
             self.assertEqual(z.read('tdata/key_data'),b'desktop')
         client.disconnect.assert_awaited_once()
+        self.assertEqual(client.UserId,42)
 
     async def test_tdata_success_logged_after_delivery(self):
         a=self.account(); q=self.query(f'tdata:{a["id"]}',2)
@@ -305,7 +320,7 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_session_discovery_is_case_insensitive_on_linux(self):
         folder=self.root/'upload'; folder.mkdir()
-        (folder/'a.SESSION').write_bytes(b'test')
+        self.make_session(folder/'a.SESSION')
         # Emulate Linux glob semantics even on Windows.
         original=Path.rglob
         def linux_glob(path, pattern):
@@ -349,7 +364,7 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Мороз не проверен: 1',text)
 
     async def test_frozen_import_shows_date_without_saving_session(self):
-        path=self.root/'upload.session'; path.write_bytes(b'test')
+        path=self.root/'upload.session'; self.make_session(path)
         app.manager.verify_session_file_alive.return_value={'alive':False,'freeze_status':'frozen'}
         result=await app.import_session(path,self.msg().from_user)
         self.assertIn('Telegram не сообщил дату',result)

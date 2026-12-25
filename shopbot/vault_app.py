@@ -5,7 +5,6 @@ import inspect
 import json
 import logging
 import shutil
-import sqlite3
 import tempfile
 import time
 import uuid
@@ -18,6 +17,7 @@ from aiogram.filters import CommandStart
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile
 from . import vault_db as db
 from .vault_audit import record, watcher as audit_watcher
@@ -25,15 +25,18 @@ from .vault_config import load_settings
 from .paths import DATA_DIR, RUNTIME_DIR
 from .session_flow import ShopSessionManager, format_freeze_error
 from .session_metadata import load_session_metadata, write_session_metadata
+from .session_metadata import snapshot_session, resolve_case_insensitive
+from .session_guard import session_guard
 from .proxy_store import load_global_proxy, save_global_proxy
 from .proxy_utils import parse_proxy_input, format_proxy_summary
 
-dp = Dispatcher()
+dp = Dispatcher(events_isolation=SimpleEventIsolation())
 settings = None
 manager = None
 FILES = DATA_DIR / 'vault_sessions'
 cooldowns = {}
 locks = {}
+scan_lock = asyncio.Lock()
 
 class Flow(StatesGroup):
     password = State()
@@ -170,22 +173,39 @@ def zip_accounts(accounts, path):
             count += 1
     if not count: raise ValueError('Нет доступных файлов сессий.')
 
+async def export_accounts(accounts, path):
+    """Export stable snapshots, not SQLite files that another client may be writing."""
+    with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
+        snapshots = []
+        for account in accounts:
+            source = Path(account['session_path'])
+            async with session_guard(source):
+                if not source.exists():
+                    continue
+                snapshot = Path(temp)/(str(account['id'])+'.session')
+                await snapshot_session(source,snapshot)
+                write_session_metadata(snapshot,metadata(source),default_api_id=settings.api_id,default_api_hash=settings.api_hash)
+                snapshots.append({**account, 'session_path':str(snapshot)})
+        await asyncio.to_thread(zip_accounts,snapshots,path)
+        return snapshots
+
 async def tdata_archive(a, folder):
     # Same converter and current-session mode used by the shop, with a SQLite snapshot.
-    from opentele2.api import API, UseCurrentSession
+    from opentele2.api import UseCurrentSession
     from opentele2.tl import TelegramClient
     meta = metadata(a['session_path'])
     if int(meta.get('app_id') or meta.get('api_id') or settings.api_id) != 2040:
         raise ValueError('Tdata доступна только для сессий Telegram Desktop (API 2040).')
     snapshot = folder/'source.session'
-    def backup():
-        source, target = sqlite3.connect(a['session_path']), sqlite3.connect(snapshot)
-        try:
-            source.backup(target)
-        finally:
-            source.close(); target.close()
-    await asyncio.to_thread(backup)
-    client = TelegramClient(str(snapshot),api=API.TelegramDesktop)
+    await snapshot_session(a['session_path'],snapshot)
+    telegram_id = meta.get('user_id')
+    if not telegram_id:
+        raise ValueError('Не сохранён Telegram ID аккаунта. Сначала выполните проверку.')
+    client = TelegramClient(str(snapshot),api_id=meta['api_id'],api_hash=meta['api_hash'],auto_post_login=False)
+    client.UserId = int(telegram_id)
+    async def offline_only(*args, **kwargs):
+        raise RuntimeError('Конвертеру tdata запрещено выполнять сетевые подключения.')
+    client.connect = offline_only
     try:
         desktop = await client.ToTDesktop(flag=UseCurrentSession)
         result = desktop.SaveTData(str(folder/'tdata'))
@@ -198,6 +218,18 @@ async def tdata_archive(a, folder):
         for file in (folder/'tdata').rglob('*'):
             if file.is_file(): z.write(file,file.relative_to(folder))
     return path
+
+async def locked_tdata_archive(account, folder):
+    if not metadata(account['session_path']).get('user_id'):
+        checked = await manager.verify_session_file_alive(account['session_path'])
+        if not checked.get('alive') or not checked.get('user_id'):
+            raise ValueError(checked.get('error') or 'Не удалось получить Telegram ID аккаунта.')
+        async with session_guard(account['session_path']):
+            write_session_metadata(account['session_path'], metadata(account['session_path']),
+                                   default_api_id=settings.api_id,default_api_hash=settings.api_hash,
+                                   extra={'user_id':checked['user_id']})
+    async with session_guard(account['session_path']):
+        return await tdata_archive(account,folder)
 
 @dp.callback_query()
 async def callback(q, state: FSMContext):
@@ -262,13 +294,13 @@ async def callback(q, state: FSMContext):
                 elif verb in {'session','tdata'}:
                     with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
                         folder=Path(temp); path=folder/'accounts.zip'
-                        if verb=='session': await asyncio.to_thread(zip_accounts,[a],path)
-                        else: path=await tdata_archive(a,folder)
+                        if verb=='session': await export_accounts([a],path)
+                        else: path=await locked_tdata_archive(a,folder)
                         await q.message.answer_document(FSInputFile(path))
                     db.event(a['id'],'session_at' if verb=='session' else 'tdata_at')
                     record(q.from_user, verb, account=a)
                 elif verb=='end_ask':
-                    await screen(q,'Завершить сессию бота? Получение кода и скачивание файлов станут недоступны. Сохраните нужные файлы заранее.',kb([[('Завершить',f'end:{a["id"]}')],[('Назад',f'open:{a["id"]}')]]))
+                    await screen(q,'Завершить эту авторизацию? Получение кода станет недоступно. Скачанные session и tdata используют ту же авторизацию и тоже перестанут работать. Другие самостоятельные входы в аккаунт не затрагиваются.',kb([[('Завершить',f'end:{a["id"]}')],[('Назад',f'open:{a["id"]}')]]))
                 elif verb=='end':
                     if not await manager.logout_and_delete_session_path(a['session_path']): raise ValueError('Не удалось подтвердить завершение сессии.')
                     db.event(a['id'],'terminated_at')
@@ -325,8 +357,8 @@ async def callback(q, state: FSMContext):
             await screen(q,'Проверяю аккаунты…')
             results=[]
             try:
-                for path in folder.rglob('*'):
-                    if not path.is_file() or path.suffix.lower() != '.session': continue
+                paths = [path for path in folder.rglob('*') if path.is_file() and path.suffix.lower() == '.session']
+                for path in paths:
                     try: results.append(await import_session(path, q.from_user))
                     except Exception as exc:
                         record(q.from_user, 'account_import', 'error', error_type=type(exc).__name__)
@@ -337,8 +369,8 @@ async def callback(q, state: FSMContext):
         elif action=='download_all':
             accounts = db.listing()
             with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
-                path=Path(temp)/'storage.zip'; await asyncio.to_thread(zip_accounts,accounts,path)
-                exported = [item for item in accounts if Path(item['session_path']).exists()]
+                path=Path(temp)/'storage.zip'
+                exported = await export_accounts(accounts,path)
                 await q.message.answer_document(FSInputFile(path))
                 for item in exported:
                     record(q.from_user, 'download_all', account=item)
@@ -350,34 +382,54 @@ async def callback(q, state: FSMContext):
         elif action=='broadcast':
             await state.set_state(Flow.broadcast); await screen(q,'Отправьте сообщение для рассылки пользователям с доступом.')
         elif action=='scan':
-            await screen(q,'Проверяю номера…')
-            accounts=db.listing()+db.listing('history'); sem=asyncio.Semaphore(5)
-            async def check(a):
-                if a['terminated_at']: return {'status':'ended'}
-                async with sem:
-                    result=await manager.verify_session_file_alive(a['session_path'])
-                if result.get('freeze_status') == 'frozen':
-                    return {'status':'frozen', 'freeze_since':result.get('freeze_since'),
-                            'freeze_date':format_freeze_error(result)}
-                if result.get('alive') and result.get('freeze_status') == 'unknown':
-                    return {'status':'unknown'}
-                return {'status':'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')}
-            results=await asyncio.gather(*(check(a) for a in accounts))
-            for item, result in zip(accounts, results):
-                details = {key:value for key,value in result.items() if key != 'status'}
-                record(q.from_user, 'scan', 'completed', item, result=result['status'], **details)
-            statuses = [r['status'] for r in results]
-            await screen(q,f'Живые: {statuses.count("alive")}\nЗаморожены: {statuses.count("frozen")}\nМороз не проверен: {statuses.count("unknown")}\nНевалидные: {statuses.count("invalid")}\nОшибки/нужна повторная проверка: {statuses.count("network")}\nЗавершены: {statuses.count("ended")}',admin_kb())
-            frozen_lines = [f'+{item["phone"]}\n{result["freeze_date"]}'
-                            for item,result in zip(accounts,results) if result['status']=='frozen']
-            for offset in range(0,len(frozen_lines),10):
-                await q.message.answer('\n\n'.join(frozen_lines[offset:offset+10]))
+            if scan_lock.locked():
+                return await screen(q,'Сканирование уже выполняется. Дождитесь завершения.',admin_kb())
+            async with scan_lock:
+                await run_scan(q)
     except Exception as exc:
         record(q.from_user, verb if verb in user_actions else 'button', 'error', a, error_type=type(exc).__name__)
         logging.exception('Vault action failed: %s',verb)
         await q.message.answer('Ошибка: '+str(exc)[:1000])
 
+async def run_scan(q):
+    await screen(q,'Проверяю номера…')
+    accounts=db.listing()+db.listing('history'); sem=asyncio.Semaphore(5)
+    async def check(a):
+        if a['terminated_at']: return {'status':'ended'}
+        async with sem:
+            try:
+                result=await manager.verify_session_file_alive(a['session_path'])
+            except Exception as exc:
+                return {'status':'network','error_type':type(exc).__name__}
+        if result.get('freeze_status') == 'frozen':
+            return {'status':'frozen', 'freeze_since':result.get('freeze_since'),
+                    'freeze_date':format_freeze_error(result)}
+        if result.get('alive') and result.get('freeze_status') == 'unknown':
+            return {'status':'unknown'}
+        return {'status':'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')}
+    results=await asyncio.gather(*(check(a) for a in accounts))
+    for item, result in zip(accounts, results):
+        details = {key:value for key,value in result.items() if key != 'status'}
+        record(q.from_user, 'scan', 'completed', item, result=result['status'], **details)
+    statuses = [r['status'] for r in results]
+    await screen(q,f'Живые: {statuses.count("alive")}\nЗаморожены: {statuses.count("frozen")}\nМороз не проверен: {statuses.count("unknown")}\nНевалидные: {statuses.count("invalid")}\nОшибки/нужна повторная проверка: {statuses.count("network")}\nЗавершены: {statuses.count("ended")}',admin_kb())
+    frozen_lines = [f'+{item["phone"]}\n{result["freeze_date"]}'
+                    for item,result in zip(accounts,results) if result['status']=='frozen']
+    for offset in range(0,len(frozen_lines),10):
+        await q.message.answer('\n\n'.join(frozen_lines[offset:offset+10]))
+
 async def import_session(path, actor=None):
+    path = resolve_case_insensitive(path)
+    # Normalize and validate a private working copy before opening a Telegram client.
+    with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as temp:
+        prepared = Path(temp)/'account.session'
+        async with session_guard(path):
+            profile = metadata(path)
+            await snapshot_session(path,prepared)
+            write_session_metadata(prepared,profile,default_api_id=settings.api_id,default_api_hash=settings.api_hash)
+        return await import_prepared_session(prepared, actor, path.name)
+
+async def import_prepared_session(path, actor, source_name):
     result=await manager.verify_session_file_alive(path)
     if not result.get('alive'):
         frozen = result.get('freeze_status') == 'frozen'
@@ -385,13 +437,18 @@ async def import_session(path, actor=None):
         if actor:
             details = {'freeze_since':result.get('freeze_since'), 'freeze_date':error} if frozen else {}
             record(actor, 'account_import', 'invalid', **details)
-        return f'{path.name}: не принят — {error}'
+        return f'{source_name}: не принят — {error}'
+    if result.get('freeze_status') == 'unknown':
+        if actor: record(actor,'account_import','invalid',reason='freeze_status_unknown')
+        return f'{source_name}: не принят — статус заморозки не подтверждён. Повторите проверку позже.'
     actual=Path(result.get('session_path') or path)
     phone=result.get('phone')
     destination=FILES/(uuid.uuid4().hex+'.session')
-    shutil.copy2(actual,destination)
     try:
-        write_session_metadata(destination,metadata(actual),default_api_id=settings.api_id,default_api_hash=settings.api_hash,extra={'phone':phone})
+        async with session_guard(actual):
+            await snapshot_session(actual,destination)
+            write_session_metadata(destination,metadata(actual),default_api_id=settings.api_id,default_api_hash=settings.api_hash,
+                                   extra={'phone':phone,'user_id':result.get('user_id')})
         if not db.add(phone,destination):
             if actor: record(actor, 'account_import', 'duplicate', phone=str(phone))
             destination.unlink(); destination.with_suffix('.json').unlink(missing_ok=True)

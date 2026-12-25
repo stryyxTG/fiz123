@@ -6,6 +6,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import os
+import uuid
+import time
+import asyncio
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,19 +44,61 @@ DESKTOP_APP_VERSIONS = [
     "7.2.8 x64",
 ]
 
+DEFAULT_CLIENT_PROFILE = {
+    'device_model': 'Desktop', 'system_version': 'Windows 11',
+    'app_version': '7.2.8 x64', 'lang_code': 'en', 'system_lang_code': 'en-US',
+    'lang_pack': '',
+}
+
+def resolve_case_insensitive(path: str | Path) -> Path:
+    path = Path(path)
+    matches = [p for p in path.parent.iterdir() if p.name.casefold() == path.name.casefold()] if path.parent.exists() else []
+    if len(matches) > 1:
+        raise ValueError('Неоднозначные имена файлов: различаются только регистром.')
+    return matches[0] if matches else path
+
+def snapshot_session_database(source: str | Path, target: str | Path) -> None:
+    """Copy committed SQLite state, including WAL, without changing the source."""
+    source, target = Path(source), Path(target)
+    if not source.is_file():
+        raise ValueError('Файл сессии не найден.')
+    if source.resolve() == target.resolve():
+        raise ValueError('Копия сессии должна иметь отдельный путь.')
+    with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as src:
+        if not src.execute("SELECT 1 FROM sqlite_master WHERE name='sessions' AND type='table'").fetchone():
+            raise ValueError('В файле нет таблицы Telegram-сессии.')
+        row = src.execute('SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1').fetchone()
+        if not row or not row[0] or not row[1] or not (0 < int(row[2] or 0) <= 65535) or not isinstance(row[3],bytes) or len(row[3]) != 256:
+            raise ValueError('Файл не содержит готовой авторизованной Telegram-сессии.')
+        with closing(sqlite3.connect(target, timeout=5)) as dest:
+            deadline = time.monotonic() + 15
+            def progress(status, remaining, total):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Не удалось получить стабильную копию сессии за 15 секунд.')
+            src.backup(dest, pages=128, progress=progress, sleep=.05)
+
+async def snapshot_session(source: str | Path, target: str | Path) -> None:
+    task = asyncio.create_task(asyncio.to_thread(snapshot_session_database, source, target))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Do not release a session lock/delete the temp folder while SQLite still writes.
+        try:
+            await task
+        finally:
+            raise
+
 
 def session_json_path(session_path: str | Path) -> Path:
     path = Path(session_path)
-    if path.suffix == ".session":
-        return path.with_suffix(".json")
-    return Path(f"{path}.json")
+    candidate = path.with_suffix('.json') if path.suffix.lower() == '.session' else Path(f'{path}.json')
+    return resolve_case_insensitive(candidate)
 
 
 def session_original_json_path(session_path: str | Path) -> Path:
     path = Path(session_path)
-    if path.suffix == ".session":
-        return path.with_suffix(".original.json")
-    return Path(f"{path}.original.json")
+    candidate = path.with_suffix('.original.json') if path.suffix.lower() == '.session' else Path(f'{path}.original.json')
+    return resolve_case_insensitive(candidate)
 
 
 _TELETHON_SESSION_COLUMNS: list[str] | None = None
@@ -130,10 +176,16 @@ def ensure_telethon_session_tables(session_path: str | Path, telethon_version: i
 
 def ensure_telethon_compatible_session_file(session_path: str | Path) -> Path:
     path = Path(session_path)
-    if path.suffix != ".session":
+    if path.suffix.lower() != ".session":
         path = Path(f"{path}.session")
+    path = resolve_case_insensitive(path)
     if not path.exists():
         return path
+    if path.suffix != '.session':
+        canonical = path.with_name(f'{path.stem}.telethon.session')
+        snapshot_session_database(path, canonical)
+        copy_session_metadata(path, canonical)
+        path = canonical
 
     expected_columns, telethon_version = _installed_telethon_session_shape()
     if not expected_columns:
@@ -146,24 +198,26 @@ def ensure_telethon_compatible_session_file(session_path: str | Path) -> Path:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'"
             ).fetchone()
             if not table:
-                return path
+                raise ValueError('В файле нет таблицы Telegram-сессии.')
             source_columns = [row[1] for row in source_db.execute("PRAGMA table_info(sessions)").fetchall()]
-            if source_columns == expected_columns:
-                ensure_telethon_session_tables(path, telethon_version)
-                return path
             required = {"dc_id", "server_address", "port", "auth_key"}
             if not required.issubset(set(source_columns)):
+                raise ValueError('Неподдерживаемая структура Telegram-сессии.')
+            stored = source_db.execute('SELECT auth_key FROM sessions LIMIT 1').fetchone()
+            if not stored or not isinstance(stored[0],bytes) or len(stored[0]) != 256:
+                raise ValueError('В файле нет готовой авторизации Telegram.')
+            if source_columns == expected_columns:
+                ensure_telethon_session_tables(path, telethon_version)
                 return path
             row = source_db.execute("SELECT * FROM sessions LIMIT 1").fetchone()
             if row is None:
                 return path
-    except sqlite3.DatabaseError:
-        return path
+    except sqlite3.DatabaseError as exc:
+        raise ValueError('Повреждённый файл Telegram-сессии.') from exc
 
     target = path.with_name(f"{path.stem}.telethon.session")
     try:
-        with closing(sqlite3.connect(str(path))) as source_db, closing(sqlite3.connect(str(target))) as target_db:
-            source_db.backup(target_db)
+        snapshot_session_database(path,target)
         with closing(sqlite3.connect(str(target))) as db:
             db.row_factory = sqlite3.Row
             columns = [info[1] for info in db.execute("PRAGMA table_info(sessions)").fetchall()]
@@ -192,8 +246,8 @@ def ensure_telethon_compatible_session_file(session_path: str | Path) -> Path:
         ensure_telethon_session_tables(target, telethon_version)
         copy_session_metadata(path, target)
         return target
-    except sqlite3.DatabaseError:
-        return path
+    except sqlite3.DatabaseError as exc:
+        raise ValueError('Не удалось подготовить совместимую копию Telegram-сессии.') from exc
 
 
 def upload_leaf_name(value: object) -> str:
@@ -313,26 +367,44 @@ def normalize_session_metadata(
     default_api_hash: str,
     fallback_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError('Метаданные JSON должны быть объектом.')
     raw = _flatten_common_metadata(raw or {})
-    profile = dict(fallback_profile or random_desktop_profile())
-
-    api_id = _first_value(raw, "api_id", "app_id", "apiId", "appId")
-    api_hash = _first_api_secret(raw, "api_hash", "app_hash", "apiHash", "appHash")
-    try:
-        api_id = int(api_id) if api_id else int(default_api_id)
-    except Exception:
-        api_id = int(default_api_id)
+    profile = dict(DEFAULT_CLIENT_PROFILE)
+    profile.update(fallback_profile or {})
+    pairs = []
+    for id_key, hash_key in (('app_id','app_hash'), ('api_id','api_hash'), ('appId','appHash'), ('apiId','apiHash')):
+        supplied_id, supplied_hash = raw.get(id_key), raw.get(hash_key)
+        if supplied_id in (None, '') and not _usable_api_secret(supplied_hash):
+            continue
+        if supplied_id in (None, '') or not _usable_api_secret(supplied_hash):
+            raise ValueError(f'Неполная пара {id_key}/{hash_key} в JSON. Укажите оба значения.')
+        try:
+            number = int(supplied_id)
+            if isinstance(supplied_id, bool) or number <= 0 or str(supplied_id).strip() != str(number):
+                raise ValueError()
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f'Некорректный {id_key} в JSON.') from None
+        pairs.append((number, str(supplied_hash).strip()))
+    if len(set(pairs)) > 1:
+        raise ValueError('Конфликтующие пары API ID/hash в JSON.')
+    if pairs:
+        api_id, api_hash = pairs[0]
+    else:
+        api_id, api_hash = int(default_api_id), str(default_api_hash).strip()
+    if api_id <= 0 or not api_hash:
+        raise ValueError('Не задана действительная пара API ID/hash.')
 
     profile.update(
         {
             "api_id": api_id,
-            "api_hash": str(api_hash or default_api_hash),
+            "api_hash": api_hash,
             "device_model": str(_first_value(raw, "device_model", "deviceModel", "device") or profile["device_model"]),
             "system_version": str(_first_value(raw, "system_version", "systemVersion", "sdk") or profile["system_version"]),
             "app_version": str(_first_value(raw, "app_version", "appVersion") or profile["app_version"]),
-            "lang_code": "en",
-            "system_lang_code": "en-US",
-            "lang_pack": "tdesktop",
+            "lang_code": str(raw.get('lang_code') or profile['lang_code']),
+            "system_lang_code": str(raw.get('system_lang_code') or profile['system_lang_code']),
+            "lang_pack": str(raw.get('lang_pack') or profile['lang_pack']),
         }
     )
 
@@ -352,7 +424,9 @@ def normalize_session_metadata(
     if twofa_password:
         profile["twofa_password"] = twofa_password
 
-    if "created_at" not in profile:
+    if raw.get('created_at'):
+        profile['created_at'] = raw['created_at']
+    elif "created_at" not in profile:
         profile["created_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return profile
 
@@ -383,7 +457,7 @@ def serialize_session_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_metadata_file(path: str | Path) -> dict[str, Any]:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def load_session_metadata(
@@ -394,6 +468,12 @@ def load_session_metadata(
 ) -> dict[str, Any]:
     path = session_json_path(session_path)
     raw = load_metadata_file(path) if path.exists() else {}
+    if not isinstance(raw, dict):
+        raise ValueError('Метаданные JSON должны быть объектом.')
+    if not raw.get('created_at'):
+        source = path if path.exists() else Path(session_path)
+        if source.exists():
+            raw['created_at'] = datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat(timespec='seconds')
     return normalize_session_metadata(raw, default_api_id=default_api_id, default_api_hash=default_api_hash)
 
 
@@ -413,7 +493,12 @@ def write_session_metadata(
     if extra:
         normalized.update({key: value for key, value in extra.items() if value not in (None, "")})
     path = session_json_path(session_path)
-    path.write_text(json.dumps(serialize_session_metadata(normalized), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_text(json.dumps(serialize_session_metadata(normalized), ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path
 
 

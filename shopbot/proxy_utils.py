@@ -148,12 +148,16 @@ def build_telegram_client(
     lang_code: str = "ru",
     system_lang_code: str = "ru-RU",
     receive_updates: bool = True,
+    request_retries: int = 6,
+    connection_retries: int = 6,
+    flood_sleep_threshold: int = 60,
 ) -> TelegramClient:
     proxy = normalize_proxy_settings(proxy_settings)
     kwargs: dict[str, Any] = {
         'timeout': 12,
-        'request_retries': 6,
-        'connection_retries': 6,
+        'request_retries': request_retries,
+        'connection_retries': connection_retries,
+        'flood_sleep_threshold': flood_sleep_threshold,
         'retry_delay': 1,
         'auto_reconnect': False,
         'device_model': device_model,

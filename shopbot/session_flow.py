@@ -33,9 +33,11 @@ from .proxy_store import load_global_proxy, load_workout_proxy
 from .proxy_utils import build_telegram_client, format_proxy_summary
 from .session_metadata import copy_session_metadata, ensure_telethon_compatible_session_file, load_session_metadata, write_session_metadata
 from .resell.pacing import TelegramActionPacer
+from .session_guard import session_guard
 
 logger = logging.getLogger(__name__)
 LOGIN_STEP_TIMEOUT = 25
+VERIFICATION_ATTEMPTS = 2
 _DEFAULT_PROXY_SETTINGS = object()
 
 _VERIFICATION_CODE_RE = re.compile(r"(?<!\d)(\d(?:[\d\s\-\u2010-\u2015\u2212\u200b\u200c\u200d]{2,18}\d)?)(?!\d)")
@@ -153,22 +155,13 @@ class ShopSessionManager:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.active: dict[int, ActiveLogin] = {}
-        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._connection_slots = asyncio.Semaphore(5)
 
-    @staticmethod
-    def _session_lock_key(session_path: str | Path) -> str:
-        path_text = str(Path(session_path).expanduser().resolve(strict=False))
-        if path_text.endswith(".telethon.session"):
-            return f"{path_text[:-len('.telethon.session')]}.session"
-        return path_text
-
-    def _get_session_lock(self, session_path: str | Path) -> asyncio.Lock:
-        key = self._session_lock_key(session_path)
-        lock = self._session_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._session_locks[key] = lock
-        return lock
+    @contextlib.asynccontextmanager
+    async def _get_session_lock(self, session_path: str | Path):
+        async with session_guard(session_path):
+            async with self._connection_slots:
+                yield
 
     async def cleanup(self, admin_id: int) -> None:
         flow = self.active.pop(admin_id, None)
@@ -216,6 +209,10 @@ class ShopSessionManager:
             app_version=str(profile["app_version"]),
             lang_code=str(profile["lang_code"]),
             system_lang_code=str(profile["system_lang_code"]),
+            receive_updates=False,
+            request_retries=0,
+            connection_retries=0,
+            flood_sleep_threshold=0,
         )
 
     async def _get_product_session_path(self, product_id: int) -> str | None:
@@ -423,6 +420,8 @@ class ShopSessionManager:
         return False
 
     async def _connect_with_backoff(self, client, max_retries: int = 6, base_delay: float = 0.6) -> None:
+        # Verification/login owns the retry budget; do not multiply retries here.
+        max_retries = 1
         for attempt in range(max_retries):
             try:
                 await asyncio.wait_for(client.connect(), timeout=LOGIN_STEP_TIMEOUT)
@@ -1062,21 +1061,21 @@ class ShopSessionManager:
 
         async with self._get_session_lock(stored_session_file):
             last_result: dict | None = None
-            for attempt in range(1, 7):
+            for attempt in range(1, VERIFICATION_ATTEMPTS + 1):
                 result = await self._verify_account_alive_once(product_id, stored_session_file)
                 if result.get("alive") or not self._is_retryable_verification_result(result):
                     if attempt > 1 and result.get("alive"):
                         logger.info(
-                            "Product session verification recovered | product=%s | attempt=%s/6",
+                            "Product session verification recovered | product=%s | attempt=%s",
                             product_id,
                             attempt,
                         )
                     return result
                 last_result = result
-                if attempt < 6:
+                if attempt < VERIFICATION_ATTEMPTS:
                     delay = min(3.0, 0.8 * attempt)
                     logger.info(
-                        "Product session verification retry scheduled | product=%s | attempt=%s/6 | delay=%.1f | error=%s",
+                        "Product session verification retry scheduled | product=%s | attempt=%s | delay=%.1f | error=%s",
                         product_id,
                         attempt,
                         delay,
@@ -1088,9 +1087,10 @@ class ShopSessionManager:
 
     async def _verify_session_file_alive_once(self, session_file: Path, *, use_proxy: bool = True, proxy_scope: str = "shop") -> dict:
         proxy_settings = load_workout_proxy() if use_proxy and proxy_scope == "workout" else (load_global_proxy() if use_proxy else None)
-        metadata = self._load_client_metadata(session_file)
-        client = self._build_client(session_file, proxy_settings, metadata)
+        client = None
         try:
+            metadata = self._load_client_metadata(session_file)
+            client = self._build_client(session_file, proxy_settings, metadata)
             await self._connect_with_backoff(client, max_retries=6)
             if not await self._run_once(client.is_user_authorized()):
                 return {"alive": False, "fatal": True, "error": "\u0422\u043e\u0432\u0430\u0440 \u043d\u0435 \u0430\u0432\u0442\u043e\u0440\u0438\u0437\u043e\u0432\u0430\u043d", "session_path": str(session_file)}
@@ -1129,7 +1129,8 @@ class ShopSessionManager:
             return result
         finally:
             try:
-                await client.disconnect()
+                if client is not None:
+                    await client.disconnect()
             except Exception:
                 pass
 
@@ -1152,21 +1153,21 @@ class ShopSessionManager:
                 return self._verification_exception_result(exc)
 
             last_result: dict | None = None
-            for attempt in range(1, 7):
+            for attempt in range(1, VERIFICATION_ATTEMPTS + 1):
                 result = await self._verify_session_file_alive_once(session_file, use_proxy=use_proxy, proxy_scope=proxy_scope)
                 if result.get("alive") or not self._is_retryable_verification_result(result):
                     if attempt > 1 and result.get("alive"):
                         logger.info(
-                            "Uploaded session verification recovered | file=%s | attempt=%s/6",
+                            "Uploaded session verification recovered | file=%s | attempt=%s",
                             session_file.name,
                             attempt,
                         )
                     return result
                 last_result = result
-                if attempt < 6:
+                if attempt < VERIFICATION_ATTEMPTS:
                     delay = min(3.0, 0.8 * attempt)
                     logger.info(
-                        "Uploaded session verification retry scheduled | file=%s | attempt=%s/6 | delay=%.1f | error=%s",
+                        "Uploaded session verification retry scheduled | file=%s | attempt=%s | delay=%.1f | error=%s",
                         session_file.name,
                         attempt,
                         delay,

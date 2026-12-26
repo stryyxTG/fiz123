@@ -404,7 +404,7 @@ async def run_scan(q):
         if result.get('freeze_status') == 'frozen':
             return {'status':'frozen', 'freeze_since':result.get('freeze_since'),
                     'freeze_date':format_freeze_error(result)}
-        if result.get('alive') and result.get('freeze_status') == 'unknown':
+        if result.get('freeze_status') == 'unknown' and not result.get('fatal'):
             return {'status':'unknown'}
         return {'status':'alive' if result.get('alive') else ('invalid' if result.get('fatal') else 'network')}
     results=await asyncio.gather(*(check(a) for a in accounts))

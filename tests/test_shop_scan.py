@@ -43,6 +43,20 @@ class ShopScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ns['session_manager'].verify_account_alive.await_count,2)
         ns['mark_product_dead_after_failed_check'].assert_not_awaited()
 
+    async def test_database_error_does_not_erase_telegram_evidence(self):
+        ns,state,q=self.setup_scan([{'alive':False,'fatal':True,'freeze_status':'frozen','user_id':100,
+                                     'phone':'79000000000','error':'Дата заморозки: 25.12.2026'}])
+        ns['mark_product_dead_after_failed_check'].side_effect=RuntimeError('private')
+        with self.assertLogs('shopbot.shop_scan',level='INFO') as events:
+            await run_deep_scan(ns,q,state)
+        saved=state.update_data.call_args.kwargs['last_scan_errors'][1]
+        self.assertIn('25.12.2026',saved)
+        self.assertIn('Ошибка обработки',saved)
+        self.assertNotIn('79000000000',str(events.output))
+        self.assertNotIn('private',str(events.output))
+        self.assertIn('Заморожены: 1',ns['safe_edit'].call_args.args[1])
+        self.assertIn('Не подтверждено: 0',ns['safe_edit'].call_args.args[1])
+
     async def test_duplicate_launch_is_rejected_and_lock_released(self):
         entered=asyncio.Event(); release=asyncio.Event()
         ns,state,q=self.setup_scan([{'alive':True,'freeze_status':'active','user_id':100,'phone':'79000000000'}])

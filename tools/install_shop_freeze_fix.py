@@ -7,6 +7,9 @@ import shutil
 
 METHODS={'_verify_account_alive_once','_verify_session_file_alive_once'}
 
+def matches(node, expression):
+    return ast.dump(node) == ast.dump(ast.parse(expression, mode='eval').body)
+
 class Returns(ast.NodeTransformer):
     def visit_Return(self,node):
         if isinstance(node.value,ast.Call) and isinstance(node.value.func,ast.Name) and node.value.func.id=='finish_check': return node
@@ -16,6 +19,17 @@ class Returns(ast.NodeTransformer):
 
 def patched(source):
     tree=ast.parse(source); lines=source.splitlines(keepends=True); replacements=[]
+    delegates = {
+        '_is_frozen_rpc_error': ('is_frozen_rpc_error', 'exc'),
+        'format_freeze_error': ('freeze_error', 'result'),
+    }
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in delegates:
+            helper, param = delegates[node.name]
+            if [a.arg for a in node.args.args] != [param]:
+                raise ValueError(f'Unsupported signature for {node.name}')
+            node.body = ast.parse(f'from .freeze_check import {helper}\nreturn {helper}({param})').body
+            replacements.append((node.lineno - 1, node.end_lineno, ast.unparse(node) + '\n'))
     manager=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='ShopSessionManager')
     names={n.name for n in manager.body if isinstance(n,ast.AsyncFunctionDef)}
     if not METHODS.union({'_check_account_freeze_status'}).issubset(names):
@@ -53,6 +67,34 @@ await run_deep_scan(globals(), query, state)
 ''').body
     cleanup=methods['mark_product_dead_after_failed_check']
     PreserveFiles().visit(cleanup)
+    for node in ast.walk(cleanup):
+        if not isinstance(node, ast.Await):
+            continue
+        if matches(node, "await update_product_status(product_id, 'dead')"):
+            if not any(isinstance(n, ast.ImportFrom) and n.module == 'db' and
+                       any(a.name == 'get_db_conn' and not a.asname for a in n.names) for n in tree.body):
+                raise ValueError('Missing get_db_conn for conditional status update')
+            cleanup.body.insert(0, ast.parse('from .shop_scan import mark_dead_if_unchanged').body[0])
+            node.value = ast.parse('mark_dead_if_unchanged(get_db_conn, product)', mode='eval').body
+    if not any(isinstance(n, ast.Await) and matches(n, 'await mark_dead_if_unchanged(get_db_conn, product)')
+               for n in ast.walk(cleanup)):
+        raise ValueError('Unsupported status update in mark_product_dead_after_failed_check')
+    # Only change the summary counter. Leave archive cleanup and its inputs untouched.
+    summary = methods.get('validate_resell_storage_accounts')
+    if summary:
+        for node in summary.body:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and
+                    isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'invalid' and
+                    matches(node.value, "sum(1 for item in results if item.get('status') in {'invalid', 'frozen'})")):
+                replacements.append((node.lineno-1, node.end_lineno,
+                                     "    invalid = sum(1 for item in results if item.get('status') == 'invalid')\n"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == 'dead_product_reason':
+            for branch in node.body:
+                if (isinstance(branch, ast.If) and branch.lineno == branch.test.end_lineno and
+                        matches(branch.test, "'frozen' in text or 'заморож' in text")):
+                    replacements.append((branch.lineno-1, branch.lineno,
+                                         '    if text.startswith("аккаунт заморожен telegram"):\n'))
     for node in (scan,cleanup):
         start=min([node.lineno]+[d.lineno for d in node.decorator_list])-1
         ast.fix_missing_locations(node)

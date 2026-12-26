@@ -245,7 +245,6 @@ from .db import (
     reset_stats,
     return_product_to_catalog,
     update_product_session_path,
-    update_product_status,
     update_channel_join_status,
     update_market_seller_profile,
     update_market_country,
@@ -3845,7 +3844,7 @@ async def get_owned_sold_product(user_id: int, product_id: int):
 
 def dead_product_reason(error: str) -> str:
     text = str(error or "").casefold()
-    if "frozen" in text or "\u0437\u0430\u043c\u043e\u0440\u043e\u0436" in text:
+    if text.startswith("аккаунт заморожен telegram"):
         return "\u0422\u0435\u043b\u0435\u0433\u0440\u0430\u043c \u043f\u043e\u043c\u0435\u0442\u0438\u043b \u0430\u043a\u043a\u0430\u0443\u043d\u0442 \u043a\u0430\u043a \u0437\u0430\u043c\u043e\u0440\u043e\u0436\u0435\u043d\u043d\u044b\u0439."
     if "сессия не найдена" in text or ("session" in text and "not found" in text):
         return "Файл session отсутствует или недоступен на сервере."
@@ -3951,7 +3950,8 @@ async def mark_product_dead_after_failed_check(product, error: str, context: str
     can_mark_dead = previous_status in {'available', 'waiting_code', 'verifying'}
     changed = False
     if previous_status != 'dead' and can_mark_dead:
-        changed = await update_product_status(product_id, 'dead')
+        from .shop_scan import mark_dead_if_unchanged
+        changed = await mark_dead_if_unchanged(get_db_conn, product)
     if changed:
         cleanup_state, removed_files, removed_size = ('verification_files_preserved', 0, 0)
         logger.info('Dead product local files cleanup | product=%s | state=%s | files=%s | size=%s', product_id, cleanup_state, removed_files, removed_size)
@@ -14971,7 +14971,7 @@ async def validate_resell_storage_accounts(archives: list[tuple[str, dict]], *, 
     frozen = sum(1 for item in results if item.get("status") == "frozen")
     errors = sum(1 for item in results if item.get("status") == "error")
     valid = sum(1 for item in results if item.get("status") == "valid")
-    invalid = sum(1 for item in results if item.get("status") in {"invalid", "frozen"})
+    invalid = sum(1 for item in results if item.get("status") == "invalid")
     return {
         "total": len(results),
         "valid": valid,

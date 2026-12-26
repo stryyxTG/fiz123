@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from telethon import functions, types
+from telethon import functions
 from telethon.errors import (
     FloodWaitError,
     PasswordHashInvalidError,
@@ -106,49 +106,14 @@ class LoginExpiredError(RuntimeError):
     pass
 
 
-_FROZEN_RPC_MARKERS = (
-    "FROZEN_METHOD_INVALID",
-    "FROZEN_PARTICIPANT_MISSING",
-)
-
-
-def _decode_telegram_json(value):
-    """Convert Telethon's JSON TL objects into regular Python values."""
-    if isinstance(value, types.JsonObject):
-        return {item.key: _decode_telegram_json(item.value) for item in value.value}
-    if isinstance(value, types.JsonArray):
-        return [_decode_telegram_json(item) for item in value.value]
-    if isinstance(value, (types.JsonString, types.JsonNumber, types.JsonBool)):
-        return value.value
-    if isinstance(value, types.JsonNull):
-        return None
-    return value
-
-
 def _is_frozen_rpc_error(exc: Exception) -> bool:
-    details = " ".join(
-        part for part in (str(getattr(exc, "message", "") or ""), str(exc), type(exc).__name__) if part
-    ).upper()
-    compact_details = re.sub(r"[^A-Z]", "", details)
-    compact_markers = tuple(marker.replace("_", "") for marker in _FROZEN_RPC_MARKERS)
-    return any(marker in details for marker in _FROZEN_RPC_MARKERS) or any(
-        marker in compact_details for marker in compact_markers
-    )
-
+    from .freeze_check import is_frozen_rpc_error
+    return is_frozen_rpc_error(exc)
 
 
 def format_freeze_error(result: dict) -> str:
-    """Use Telegram's freeze timestamp, never the time our checker detected it."""
-    raw = result.get('freeze_since')
-    try:
-        stamp = float(raw)
-        if stamp <= 0:
-            raise ValueError('Missing timestamp')
-        date = datetime.fromtimestamp(stamp, timezone(timedelta(hours=5))).strftime('%d.%m.%Y %H:%M:%S')
-        date += ' (UTC+5)'
-    except (TypeError, ValueError, OverflowError, OSError):
-        date = 'Telegram не сообщил дату'
-    return 'Аккаунт заморожен Telegram.\nДата заморозки: ' + date
+    from .freeze_check import freeze_error
+    return freeze_error(result)
 
 
 class ShopSessionManager:
@@ -954,6 +919,7 @@ class ShopSessionManager:
         result = {"alive": False, "fatal": fatal, "error": error, "error_type": class_name}
         if frozen:
             result["freeze_status"] = "frozen"
+            result["freeze_source"] = "rpc"
             result['error'] = format_freeze_error(result)
         return result
 

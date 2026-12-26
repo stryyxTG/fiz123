@@ -8,6 +8,31 @@ from shopbot.freeze_check import check_freeze,finish_check
 
 
 class ShopFreezeTests(unittest.IsolatedAsyncioTestCase):
+    def test_legacy_summary_counts_and_conditional_update(self):
+        root=Path(__file__).resolve().parent.parent
+        script=runpy.run_path(str(root/'tools/install_shop_freeze_fix.py'))
+        old = """
+from .db import get_db_conn
+async def admin_scan_start(query, state):
+    pass
+async def mark_product_dead_after_failed_check(product, error, context):
+    changed = await update_product_status(product_id, 'dead')
+    return changed
+async def validate_resell_storage_accounts(results):
+    invalid = sum(1 for item in results if item.get('status') in {'invalid', 'frozen'})
+    return invalid
+def dead_product_reason(error):
+    text = error.casefold()
+    if 'frozen' in text or 'заморож' in text:
+        return 'frozen'
+"""
+        result = script['patched_app'](old)
+        self.assertEqual(script['patched_app'](result), result)
+        self.assertIn('await mark_dead_if_unchanged(get_db_conn, product)', result)
+        self.assertNotIn('await update_product_status', result)
+        self.assertIn("item.get('status') == 'invalid'", result)
+        self.assertIn('text.startswith', result)
+
     async def test_deep_scan_delegates_to_enabled_scanner_and_preserves_files(self):
         root=Path(__file__).resolve().parent.parent
         script=runpy.run_path(str(root/'tools/install_shop_freeze_fix.py'))

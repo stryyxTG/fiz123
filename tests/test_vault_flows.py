@@ -363,6 +363,18 @@ class VaultFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Живые: 0',text)
         self.assertIn('Мороз не проверен: 1',text)
 
+    async def test_inconclusive_result_after_normalization_is_still_unknown(self):
+        from shopbot.freeze_check import finish_check
+        self.account(owner=None)
+        app.manager.verify_session_file_alive.return_value = finish_check(
+            {'alive': True, 'fatal': False, 'freeze_status': 'unknown'}
+        )
+        q = self.query('scan')
+        await app.callback(q, State())
+        text = q.message.edit_text.call_args.args[0]
+        self.assertIn('Мороз не проверен: 1', text)
+        self.assertIn('повторная проверка: 0', text)
+
     async def test_frozen_import_shows_date_without_saving_session(self):
         path=self.root/'upload.session'; self.make_session(path)
         app.manager.verify_session_file_alive.return_value={'alive':False,'freeze_status':'frozen'}

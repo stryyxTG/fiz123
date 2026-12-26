@@ -8,6 +8,25 @@ from .freeze_check import validate_identity
 _locks = weakref.WeakKeyDictionary()
 logger = logging.getLogger(__name__)
 
+
+async def mark_dead_if_unchanged(get_db_conn, product):
+    """Do not overwrite a sale, removal or reassignment made during verification."""
+    if product['status'] not in {'available', 'waiting_code', 'verifying'}:
+        return False
+    async with get_db_conn() as db:
+        cursor = await db.execute(
+            """UPDATE products SET status = 'dead'
+               WHERE product_id = ? AND status = ?
+                 AND sold_to IS ? AND session_path IS ?
+                 AND telegram_id IS ? AND phone IS ?""",
+            tuple(product[key] for key in (
+                'product_id', 'status', 'sold_to', 'session_path', 'telegram_id', 'phone'
+            )),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
 async def run_deep_scan(ns, query, state):
     await ns['ensure_known_user'](query)
     if not ns['is_admin'](query.from_user.id): return
@@ -51,19 +70,24 @@ async def run_deep_scan(ns, query, state):
                     category='invalid'
                 else: category='unknown'
                 counts[category]+=1
-                logger.info('Deep scan result | product=%s | expected_id=%s | expected_phone=%s | actual_id=%s | actual_phone=%s | category=%s | since=%s | source=%s',
-                            pid,product['telegram_id'],product['phone'],identity,result.get('phone'),category,result.get('freeze_since'),result.get('freeze_source','unknown'))
+                logger.info('Deep scan result | product=%s | category=%s | since=%s | source=%s',
+                            pid,category,result.get('freeze_since'),result.get('freeze_source','unknown'))
                 if category!='active':
                     reason=result.get('error') or 'Проверка не завершена; отсутствие заморозки не подтверждено.'
                     errors[pid]=f'{reason}\nФактический ID: {identity or "—"}; номер: {result.get("phone") or "—"}'
                     # Classification never performs log_out or file removal. Only confirmed
                     # failures may change availability; unknown/mismatched records stay intact.
                     if category in {'frozen','invalid'}:
-                        await ns['mark_product_dead_after_failed_check'](product,reason,f'Глубокая проверка администратором {query.from_user.id}')
+                        changed = await ns['mark_product_dead_after_failed_check'](product,reason,f'Глубокая проверка администратором {query.from_user.id}')
+                        if not changed:
+                            errors[pid] += '\nКарточка изменилась во время проверки. Статус не перезаписан.'
             except Exception as exc:
-                if category is None: counts['unknown']+=1
-                errors[pid]=f'Проверка не завершена ({type(exc).__name__}); товар и файлы сохранены.'
-                logger.exception('Deep scan item failed | product=%s',pid)
+                if category is None:
+                    counts['unknown']+=1
+                    errors[pid]=f'Проверка не завершена ({type(exc).__name__}).'
+                else:
+                    errors[pid] = errors.get(pid, category) + f'\nОшибка обработки результата ({type(exc).__name__}). Проверьте статус в базе.'
+                logger.error('Deep scan item failed | product=%s | error_type=%s',pid,type(exc).__name__)
             if index<len(products): await asyncio.sleep(interval)
         await state.update_data(last_scan_errors=errors,scan_interval=interval,scan_limit=limit,scan_country_ids=sorted(selected_ids))
         rows=[]

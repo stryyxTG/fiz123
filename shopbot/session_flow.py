@@ -937,8 +937,6 @@ class ShopSessionManager:
             metadata = self._load_client_metadata(session_file)
             client = self._build_client(session_file, proxy_settings, metadata)
             await self._connect_with_backoff(client, max_retries=6)
-            if not await self._run_once(client.is_user_authorized()):
-                return finish_check({'alive': False, 'fatal': True, 'error': 'Товар не авторизован', 'session_path': str(session_file)}, locals().get('me'))
             me = await self._run_once(client.get_me())
             if me is None:
                 return finish_check({'alive': False, 'fatal': False, 'error': 'Telegram не вернул данные профиля', 'session_path': str(session_file)}, locals().get('me'))
@@ -1005,7 +1003,7 @@ class ShopSessionManager:
             metadata = self._load_client_metadata(session_file)
             client = self._build_client(session_file, proxy_settings, metadata)
             await self._connect_with_backoff(client, max_retries=6)
-            if not await self._run_once(client.is_user_authorized()):
+            if proxy_scope == 'workout' and not await self._run_once(client.is_user_authorized()):
                 return finish_check({'alive': False, 'fatal': True, 'error': 'Товар не авторизован', 'session_path': str(session_file)}, locals().get('me'))
             if proxy_scope == 'workout':
                 with contextlib.suppress(Exception):

@@ -6,6 +6,32 @@ from shopbot.shop_scan import run_deep_scan
 
 
 class ShopScanTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runs_three_checks_concurrently_and_keeps_result_order(self):
+        ns, state, query = self.setup_scan([None] * 7)
+        active = 0
+        peak = 0
+        completed = []
+        trio_started = asyncio.Event()
+
+        async def verify(pid):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            if active == 3:
+                trio_started.set()
+            await trio_started.wait()
+            await asyncio.sleep(0.005 if pid == 1 else 0)
+            active -= 1
+            completed.append(pid)
+            return {'freeze_status': 'frozen', 'fatal': True, 'user_id': 99 + pid}
+
+        ns['session_manager'].verify_account_alive.side_effect = verify
+        await asyncio.wait_for(run_deep_scan(ns, query, state), timeout=3)
+        self.assertEqual(peak, 3)
+        self.assertNotEqual(completed[0], 1)
+        marked = ns['mark_product_dead_after_failed_check'].await_args_list
+        self.assertEqual([call.args[0]['product_id'] for call in marked], list(range(1, 8)))
+
     def setup_scan(self,results):
         products=[{'product_id':i+1,'phone':str(79000000000+i),'telegram_id':100+i} for i in range(len(results))]
         ns={'ensure_known_user':AsyncMock(),'is_admin':lambda uid:True,'safe_callback_answer':AsyncMock(),'safe_edit':AsyncMock(),

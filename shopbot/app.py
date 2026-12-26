@@ -13071,7 +13071,7 @@ async def admin_scan_interval_custom(query: CallbackQuery, state: FSMContext):
     await safe_edit(
         query.message,
         f"<b>Интервал проверки</b>\n\n"
-        f"Введите задержку между товарами в секундах.\n"
+        f"Введите задержку между группами проверок в секундах.\n"
         f"Минимум: <b>{SCAN_MIN_INTERVAL}</b>, максимум: <b>{SCAN_MAX_INTERVAL}</b>.",
         cancel_flow_kb("admin_scan_accounts"),
     )
@@ -13155,7 +13155,7 @@ async def admin_scan_confirm(query: CallbackQuery, state: FSMContext):
     await safe_edit(
         query.message,
         "<b>Подтвердите глубокую проверку</b>\n\n"
-        "Бот будет по очереди подключаться к сеccuям товаров. "
+        "Бот будет подключаться к сессиям до трёх товаров одновременно. "
         "Это не локальный скан файлов, поэтому запускать нужно осторожно.\n\n"
         f"<b>Интервал:</b> {interval} сек\n"
         f"<b>Лимит:</b> {admin_scan_limit_label(limit)}\n"

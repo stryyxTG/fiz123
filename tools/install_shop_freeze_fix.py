@@ -17,6 +17,22 @@ class Returns(ast.NodeTransformer):
             ast.Call(func=ast.Attribute(value=ast.Call(func=ast.Name(id='locals',ctx=ast.Load()),args=[],keywords=[]),attr='get',ctx=ast.Load()),args=[ast.Constant('me')],keywords=[])],keywords=[])
         return node
 
+
+class RemoveRedundantAuthorizationCheck(ast.NodeTransformer):
+    def __init__(self, keep_workout):
+        self.keep_workout = keep_workout
+
+    def visit_If(self, node):
+        if matches(node.test, 'not await self._run_once(client.is_user_authorized())'):
+            if not self.keep_workout:
+                return None
+            node.test = ast.parse(
+                "proxy_scope == 'workout' and not await self._run_once(client.is_user_authorized())",
+                mode='eval',
+            ).body
+            return node
+        return self.generic_visit(node)
+
 def patched(source):
     tree=ast.parse(source); lines=source.splitlines(keepends=True); replacements=[]
     delegates = {
@@ -39,6 +55,12 @@ def patched(source):
         if method.name=='_check_account_freeze_status':
             method.body=ast.parse('from .freeze_check import check_freeze\nreturn await check_freeze(self, client)').body
         elif method.name in METHODS:
+            if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and
+                   n.func.attr == 'get_me' for n in ast.walk(method)):
+                RemoveRedundantAuthorizationCheck(
+                    method.name == '_verify_session_file_alive_once' and
+                    any(a.arg == 'proxy_scope' for a in method.args.kwonlyargs + method.args.args)
+                ).visit(method)
             Returns().visit(method)
             if not any(isinstance(n,ast.ImportFrom) and n.module=='freeze_check' for n in method.body):
                 method.body.insert(0,ast.ImportFrom(module='freeze_check',names=[ast.alias(name='finish_check')],level=1))
@@ -100,7 +122,15 @@ await run_deep_scan(globals(), query, state)
         ast.fix_missing_locations(node)
         replacements.append((start,node.end_lineno,ast.unparse(node)+'\n'))
     for start,end,text in sorted(replacements,reverse=True): lines[start:end]=[text]
-    result=''.join(lines); compile(result,'app.py','exec'); return result
+    result=''.join(lines).replace(
+        'Введите задержку между товарами в секундах.',
+        'Введите задержку между группами проверок в секундах.',
+    ).replace(
+        'Бот будет по очереди подключаться к сеccuям товаров.',
+        'Бот будет подключаться к сессиям до трёх товаров одновременно.',
+    )
+    compile(result,'app.py','exec')
+    return result
 
 def patched_proxy(source,kind):
     tree=ast.parse(source); lines=source.splitlines(keepends=True); replacements=[]; found=set()

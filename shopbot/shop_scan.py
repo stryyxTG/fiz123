@@ -1,4 +1,4 @@
-"""Sequential deep shop scan sharing the single-account verification routine."""
+"""Deep shop scan sharing the single-account verification routine."""
 import asyncio
 import logging
 import weakref
@@ -7,6 +7,21 @@ from .freeze_check import validate_identity
 
 _locks = weakref.WeakKeyDictionary()
 logger = logging.getLogger(__name__)
+SCAN_PARALLEL = 3
+
+
+async def scan_results(products, verify, interval):
+    """Check one group at a time and return results in catalog order."""
+    for start in range(0, len(products), SCAN_PARALLEL):
+        batch = products[start:start + SCAN_PARALLEL]
+        results = await asyncio.gather(
+            *(verify(product['product_id']) for product in batch),
+            return_exceptions=True,
+        )
+        for product, result in zip(batch, results):
+            yield product, result
+        if start + len(batch) < len(products):
+            await asyncio.sleep(interval)
 
 
 async def mark_dead_if_unchanged(get_db_conn, product):
@@ -34,8 +49,8 @@ async def run_deep_scan(ns, query, state):
     if lock.locked():
         await ns['safe_callback_answer'](query,'Проверка уже выполняется. Дождитесь завершения.',show_alert=True)
         return
-    await ns['safe_callback_answer'](query,'Запускаю проверку.')
     async with lock:
+        await ns['safe_callback_answer'](query,'Запускаю проверку.')
         data=await state.get_data()
         interval=ns['normalize_scan_interval'](data.get('scan_interval'))
         limit=ns['normalize_scan_limit'](data.get('scan_limit'))
@@ -46,15 +61,17 @@ async def run_deep_scan(ns, query, state):
             return
         products=await ns['list_available_products_for_countries'](countries,limit=effective) if countries else await ns['list_products'](status='available',limit=effective)
         errors={}; counts={'active':0,'frozen':0,'invalid':0,'unknown':0,'mismatch':0}; seen=set()
-        for index,product in enumerate(products,1):
+        await ns['safe_edit'](
+            query.message, f'<b>Глубокая проверка</b> · 0/{len(products)}\nПараллельных проверок: до {SCAN_PARALLEL}'
+        )
+        completed = 0
+        async for product, checked in scan_results(products, ns['session_manager'].verify_account_alive, interval):
             pid=product['product_id']
             category=None
-            await ns['safe_edit'](query.message,
-                f'<b>Глубокая проверка</b> · {index}/{len(products)}\nТовар #{pid}\n'
-                f'Без мороза: {counts["active"]} · Мороз: {counts["frozen"]}\n'
-                f'Не подтверждено: {counts["unknown"]} · Несовпадений: {counts["mismatch"]}')
             try:
-                result=validate_identity(await ns['session_manager'].verify_account_alive(pid),dict(product))
+                if isinstance(checked, BaseException):
+                    raise checked
+                result=validate_identity(checked,dict(product))
                 identity=result.get('user_id')
                 if identity and identity in seen:
                     result={**result,'alive':False,'fatal':False,'freeze_status':'unknown','identity_mismatch':True,
@@ -88,7 +105,12 @@ async def run_deep_scan(ns, query, state):
                 else:
                     errors[pid] = errors.get(pid, category) + f'\nОшибка обработки результата ({type(exc).__name__}). Проверьте статус в базе.'
                 logger.error('Deep scan item failed | product=%s | error_type=%s',pid,type(exc).__name__)
-            if index<len(products): await asyncio.sleep(interval)
+            completed += 1
+            if completed % SCAN_PARALLEL == 0 and completed < len(products):
+                await ns['safe_edit'](query.message,
+                    f'<b>Глубокая проверка</b> · {completed}/{len(products)}\n'
+                    f'Без мороза: {counts["active"]} · Мороз: {counts["frozen"]}\n'
+                    f'Не подтверждено: {counts["unknown"]} · Несовпадений: {counts["mismatch"]}')
         await state.update_data(last_scan_errors=errors,scan_interval=interval,scan_limit=limit,scan_country_ids=sorted(selected_ids))
         rows=[]
         if errors: rows.append([InlineKeyboardButton(text='Посмотреть ошибки',callback_data='admin_scan_failed_list')])

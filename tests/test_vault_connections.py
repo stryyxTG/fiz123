@@ -58,6 +58,18 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                   get_me=AsyncMock(return_value=NS(id=42,phone='79990000000',username='tester',first_name='Test')),
                   disconnect=AsyncMock())
 
+    async def test_normal_checks_use_profile_without_extra_authorization_probe(self):
+        path = self.session()
+        client = self.fake_client()
+        client.is_user_authorized.return_value = False
+        self.manager._build_client = Mock(return_value=client)
+        self.manager._check_account_freeze_status = AsyncMock(return_value={'freeze_status': 'active'})
+        self.manager._get_product_session_path = AsyncMock(return_value=str(path))
+        self.assertTrue((await self.manager.verify_session_file_alive(path))['alive'])
+        self.assertTrue((await self.manager.verify_account_alive(1))['alive'])
+        client.is_user_authorized.assert_not_awaited()
+        self.assertEqual(client.disconnect.await_count, 2)
+
     async def test_existing_profile_survives_real_import_and_second_connection(self):
         source=self.session('ACCOUNT.SESSION')
         raw={'app_id':2040,'app_hash':'test','device':'Original device','sdk':'Original OS',

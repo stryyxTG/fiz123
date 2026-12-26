@@ -5,7 +5,6 @@ import contextlib
 import inspect
 import logging
 import re
-import shutil
 import sqlite3
 import time
 import unicodedata
@@ -589,21 +588,26 @@ class ShopSessionManager:
         return me
 
     async def finalize_product_session(self, admin_id: int, product_id: int) -> Path:
+        import tempfile
+        from .session_metadata import snapshot_session
+
         flow = self.get(admin_id)
         final_base = product_session_base_path(product_id)
         final_session = Path(f"{final_base}.session")
         source_session = Path(f"{flow.temp_session_base}.session")
         if not source_session.exists():
             raise RuntimeError("Файл сессии не найден после логина.")
-        try:
-            await flow.client.disconnect()
-        except Exception:
-            pass
+        await flow.client.disconnect()
         final_session.parent.mkdir(parents=True, exist_ok=True)
-        if final_session.exists():
-            final_session.unlink()
-        shutil.copy2(source_session, final_session)
-        copy_session_metadata(flow.temp_session_base, final_session)
+        with tempfile.TemporaryDirectory(dir=final_session.parent) as staging:
+            staged_session = Path(staging) / final_session.name
+            await snapshot_session(source_session, staged_session)
+            copy_session_metadata(flow.temp_session_base, staged_session)
+            for suffix in (".json", ".original.json"):
+                staged_metadata = staged_session.with_suffix(suffix)
+                if staged_metadata.exists():
+                    staged_metadata.replace(final_session.with_suffix(suffix))
+            staged_session.replace(final_session)
         for suffix in (".session", ".json", ".original.json", ".session-journal", ".session-wal", ".session-shm"):
             path = Path(f"{flow.temp_session_base}{suffix}")
             if path.exists():

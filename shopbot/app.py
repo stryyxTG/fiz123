@@ -24836,7 +24836,17 @@ async def finish_admin_add_products(message: Message, state: FSMContext, admin_i
         )
 
         if not uploaded_session_path:
-            final_session = await session_manager.finalize_product_session(admin_id, product_id)
+            try:
+                final_session = await session_manager.finalize_product_session(admin_id, product_id)
+            except Exception:
+                async with get_db_conn() as db:
+                    await db.execute(
+                        "UPDATE products SET status = 'removed' "
+                        "WHERE product_id = ? AND status = 'available' AND session_path = 'pending'",
+                        (product_id,),
+                    )
+                    await db.commit()
+                raise
             await update_product_session_path(product_id, str(final_session))
 
         if not uploaded_alive_check:

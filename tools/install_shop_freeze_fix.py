@@ -166,19 +166,90 @@ def patched_proxy(source,kind):
     for start,end,text in sorted(replacements,reverse=True): lines[start:end]=[text]
     result=''.join(lines); compile(result,'proxy-patch','exec'); return result
 
+def patched_session_storage(flow_source, metadata_source, current_flow, current_metadata):
+    """Install the SQLite copy routines without replacing local client profiles."""
+    def find_method(source):
+        manager = next(node for node in ast.parse(source).body
+                       if isinstance(node, ast.ClassDef) and node.name == 'ShopSessionManager')
+        return next(node for node in manager.body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == 'finalize_product_session')
+
+    original = find_method(flow_source)
+    replacement = find_method(current_flow)
+    if ast.dump(original.args) != ast.dump(replacement.args):
+        raise ValueError('Unsupported signature for finalize_product_session')
+    lines = flow_source.splitlines(keepends=True)
+    current_lines = current_flow.splitlines(keepends=True)
+    lines[original.lineno - 1:original.end_lineno] = current_lines[replacement.lineno - 1:replacement.end_lineno]
+    flow_source = ''.join(lines)
+
+    existing = {node.name for node in ast.parse(metadata_source).body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    helpers = [node for node in ast.parse(current_metadata).body
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and node.name in {'snapshot_session', 'snapshot_session_database'} - existing]
+    if helpers:
+        metadata_source = (metadata_source.rstrip() + '\n\nimport asyncio\nimport time\n'
+                           'import sqlite3\nfrom contextlib import closing\nfrom pathlib import Path\n\n'
+                           + '\n\n'.join(ast.unparse(node) for node in helpers) + '\n')
+    compile(flow_source, 'session_flow.py', 'exec')
+    compile(metadata_source, 'session_metadata.py', 'exec')
+    return flow_source, metadata_source
+
+
+def patched_upload_cleanup(source, current_app):
+    def locate(text, patched):
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, ast.If) or not matches(node.test, 'not uploaded_session_path'):
+                continue
+            first = node.body[0]
+            if patched and isinstance(first, ast.Try):
+                first = first.body[0]
+            if isinstance(first, ast.Assign) and matches(
+                    first.value, 'await session_manager.finalize_product_session(admin_id, product_id)'):
+                return node
+        raise ValueError('Unsupported single upload finalization block')
+
+    original = locate(source, patched=True)
+    if isinstance(original.body[0], ast.Try):
+        return source
+    replacement = locate(current_app, patched=True).body[0]
+    if not isinstance(replacement, ast.Try):
+        raise ValueError('Missing upload cleanup in the source project')
+    lines = source.splitlines(keepends=True)
+    start = original.body[0]
+    indent = ' ' * start.col_offset
+    lines[start.lineno - 1:start.end_lineno] = [
+        ''.join(indent + line + '\n' for line in ast.unparse(replacement).splitlines())
+    ]
+    result = ''.join(lines)
+    compile(result, 'app.py', 'exec')
+    return result
+
+
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('shops',nargs='+'); parser.add_argument('--check',action='store_true')
     args=parser.parse_args()
     helper=(Path(__file__).resolve().parent.parent/'shopbot'/'freeze_check.py').read_text(encoding='utf-8')
     scanner=(Path(__file__).resolve().parent.parent/'shopbot'/'shop_scan.py').read_text(encoding='utf-8')
     policy=(Path(__file__).resolve().parent.parent/'shopbot'/'proxy_policy.py').read_text(encoding='utf-8')
+    source_dir = Path(__file__).resolve().parent.parent / 'shopbot'
+    current_flow = (source_dir / 'session_flow.py').read_text(encoding='utf-8')
+    current_metadata = (source_dir / 'session_metadata.py').read_text(encoding='utf-8')
+    current_app = (source_dir / 'app.py').read_text(encoding='utf-8')
     plans=[]
     for directory in args.shops:
         target=Path(directory).resolve()/'shopbot'/'session_flow.py'
         result=patched(target.read_text(encoding='utf-8-sig'))
+        metadata = target.with_name('session_metadata.py')
+        original_metadata = metadata.read_text(encoding='utf-8-sig')
+        result, updated_metadata = patched_session_storage(result, original_metadata, current_flow, current_metadata)
+        if updated_metadata != original_metadata:
+            plans.append((metadata, updated_metadata))
         plans.append((target,result))
         app=target.with_name('app.py')
-        plans.append((app,patched_proxy(patched_app(app.read_text(encoding='utf-8-sig')),'app')))
+        app_source = patched_app(app.read_text(encoding='utf-8-sig'))
+        plans.append((app, patched_proxy(patched_upload_cleanup(app_source, current_app), 'app')))
         for path,kind in ((target.with_name('proxy_utils.py'),'utils'),(target.parent/'resell'/'refresher.py','refresher')):
             plans.append((path,patched_proxy(path.read_text(encoding='utf-8-sig'),kind)))
     for target,result in plans:

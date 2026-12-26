@@ -58,6 +58,36 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                   get_me=AsyncMock(return_value=NS(id=42,phone='79990000000',username='tester',first_name='Test')),
                   disconnect=AsyncMock())
 
+    async def test_finalizing_login_copies_committed_wal_and_metadata(self):
+        source = self.session()
+        source.with_suffix('.json').write_text('{"app_id":2040}', encoding='utf-8')
+        base = self.root/'products'/'item'
+        client = self.fake_client()
+        self.manager.active[1] = NS(temp_session_base=source.with_suffix(''), client=client)
+        with closing(sqlite3.connect(source)) as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('CREATE TABLE wal_test (value)')
+            conn.execute('INSERT INTO wal_test VALUES (42)')
+            conn.commit()
+            with patch.object(flow, 'product_session_base_path', return_value=base):
+                path = await self.manager.finalize_product_session(1, 10)
+            with closing(sqlite3.connect(path)) as dest:
+                self.assertEqual(dest.execute('SELECT value FROM wal_test').fetchone(), (42,))
+        self.assertEqual(path.with_suffix('.json').read_text(encoding='utf-8'), '{"app_id":2040}')
+        self.assertNotIn(1, self.manager.active)
+
+    async def test_failed_disconnect_does_not_publish_session(self):
+        source = self.session()
+        base = self.root/'item'
+        client = self.fake_client()
+        client.disconnect.side_effect = ConnectionError('disconnect failed')
+        self.manager.active[1] = NS(temp_session_base=source.with_suffix(''), client=client)
+        with patch.object(flow, 'product_session_base_path', return_value=base):
+            with self.assertRaises(ConnectionError):
+                await self.manager.finalize_product_session(1, 10)
+        self.assertTrue(source.exists())
+        self.assertFalse(base.with_suffix('.session').exists())
+
     async def test_normal_checks_use_profile_without_extra_authorization_probe(self):
         path = self.session()
         client = self.fake_client()

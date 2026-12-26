@@ -78,7 +78,7 @@ class PreserveFiles(ast.NodeTransformer):
             return ast.Tuple(elts=[ast.Constant('verification_files_preserved'),ast.Constant(0),ast.Constant(0)],ctx=ast.Load())
         return self.generic_visit(node)
 
-def patched_app(source):
+def patched_app(source, current_app=None):
     tree=ast.parse(source); lines=source.splitlines(keepends=True); replacements=[]
     methods={n.name:n for n in tree.body if isinstance(n,ast.AsyncFunctionDef)}
     if not {'admin_scan_start','mark_product_dead_after_failed_check'}.issubset(methods):
@@ -100,7 +100,27 @@ await run_deep_scan(globals(), query, state)
             node.value = ast.parse('mark_dead_if_unchanged(get_db_conn, product)', mode='eval').body
     if not any(isinstance(n, ast.Await) and matches(n, 'await mark_dead_if_unchanged(get_db_conn, product)')
                for n in ast.walk(cleanup)):
-        raise ValueError('Unsupported status update in mark_product_dead_after_failed_check')
+        # Some deployed versions use a different DB helper or inline the update.
+        # Replace the whole handler body so no unguarded write survives.
+        parameters = [arg.arg for arg in cleanup.args.args]
+        has_db_connection = any(
+            isinstance(node, ast.ImportFrom) and node.module == 'db'
+            and any(alias.name == 'get_db_conn' and not alias.asname for alias in node.names)
+            for node in tree.body
+        )
+        has_phone_formatter = any(
+            isinstance(node, ast.FunctionDef) and node.name == 'mask_phone'
+            or isinstance(node, ast.ImportFrom)
+            and any(alias.name == 'mask_phone' and not alias.asname for alias in node.names)
+            for node in tree.body
+        )
+        if (current_app is None or parameters != ['product', 'error', 'context']
+                or not has_db_connection or 'notify_dead_product_to_admins' not in methods
+                or not has_phone_formatter):
+            raise ValueError('Unsupported status update in mark_product_dead_after_failed_check')
+        verified = next(node for node in ast.parse(current_app).body
+                        if isinstance(node, ast.AsyncFunctionDef) and node.name == cleanup.name)
+        cleanup.body = verified.body
     # Only change the summary counter. Leave archive cleanup and its inputs untouched.
     summary = methods.get('validate_resell_storage_accounts')
     if summary:
@@ -268,9 +288,12 @@ def main():
             plans.append((metadata, updated_metadata))
         plans.append((target,result))
         app=target.with_name('app.py')
-        app_source = patched_app(app.read_text(encoding='utf-8-sig'))
-        app_source = patched_metadata_lookup(app_source, current_app)
-        plans.append((app, patched_proxy(patched_upload_cleanup(app_source, current_app), 'app')))
+        try:
+            app_source = patched_app(app.read_text(encoding='utf-8-sig'), current_app)
+            app_source = patched_metadata_lookup(app_source, current_app)
+            plans.append((app, patched_proxy(patched_upload_cleanup(app_source, current_app), 'app')))
+        except ValueError as exc:
+            parser.error(f'{app}: {exc}')
         for path,kind in ((target.with_name('proxy_utils.py'),'utils'),(target.parent/'resell'/'refresher.py','refresher')):
             plans.append((path,patched_proxy(path.read_text(encoding='utf-8-sig'),kind)))
     for target,result in plans:

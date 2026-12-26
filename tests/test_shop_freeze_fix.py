@@ -8,6 +8,32 @@ from shopbot.freeze_check import check_freeze,finish_check
 
 
 class ShopFreezeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_alternate_shop_status_helper_is_replaced_by_guarded_handler(self):
+        root = Path(__file__).resolve().parent.parent
+        patch_app = runpy.run_path(str(root/'tools/install_shop_freeze_fix.py'))['patched_app']
+        current = (root/'shopbot/app.py').read_text(encoding='utf-8')
+        old = current.replace(
+            'changed = await mark_dead_if_unchanged(get_db_conn, product)',
+            "changed = await legacy_update(product_id, status='dead')",
+            1,
+        )
+        updated = patch_app(old, current)
+        self.assertEqual(updated, patch_app(updated, current))
+        node = next(n for n in ast.parse(updated).body if isinstance(n, ast.AsyncFunctionDef)
+                    and n.name == 'mark_product_dead_after_failed_check')
+        self.assertNotIn('legacy_update', ast.unparse(node))
+        namespace = {'__package__': 'shopbot', 'get_db_conn': object(),
+                     'notify_dead_product_to_admins': AsyncMock(),
+                     'logger': NS(info=lambda *args: None, warning=lambda *args: None),
+                     'mask_phone': lambda _: 'masked'}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), 'legacy', 'exec'), namespace)
+        product = {'product_id': 17, 'status': 'available', 'phone': 'test'}
+        with patch('shopbot.shop_scan.mark_dead_if_unchanged', new_callable=AsyncMock) as change:
+            change.return_value = False
+            self.assertFalse(await namespace[node.name](product, 'reason', 'scan'))
+            change.assert_awaited_once_with(namespace['get_db_conn'], product)
+        namespace['notify_dead_product_to_admins'].assert_not_awaited()
+
     def test_legacy_summary_counts_and_conditional_update(self):
         root=Path(__file__).resolve().parent.parent
         script=runpy.run_path(str(root/'tools/install_shop_freeze_fix.py'))

@@ -1,6 +1,6 @@
 aiogram>=3.31,<4
 aiosqlite
-Telethon==1.45.0
+Telethon==1.46.0
 opentele2
 openpyxl
 python-dotenv

@@ -3197,11 +3197,18 @@ def parse_session_metadata_bytes(content: bytes, file_name: str | None = None) -
 
 
 def metadata_lookup_put(lookup: dict, file_name: str | None, metadata: dict) -> None:
+    if file_name:
+        stem = Path(zip_member_leaf_name(file_name)).stem.casefold().removesuffix(".session")
+        lookup[("exact_name", stem)] = metadata
     for key in metadata_match_keys(file_name or metadata.get("session_file") or "", metadata):
         lookup[key] = metadata
 
 
 def find_metadata_for_session(session_path: str | Path, lookup: dict, file_name: str | None = None) -> dict | None:
+    stem = Path(zip_member_leaf_name(str(file_name or session_path))).stem.casefold()
+    exact = lookup.get(("exact_name", stem))
+    if exact is not None:
+        return exact
     for key in metadata_match_keys(file_name or session_path):
         metadata = lookup.get(key)
         if metadata:

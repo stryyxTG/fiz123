@@ -6,6 +6,15 @@ from shopbot import app
 
 
 class BulkUploadParallelTests(unittest.IsolatedAsyncioTestCase):
+    def test_exact_json_filename_wins_over_shared_numeric_alias(self):
+        lookup = {}
+        exact = {"user_id": 111111}
+        other = {"user_id": 222222}
+        app.metadata_lookup_put(lookup, "Alpha-12345.session.JSON", exact)
+        app.metadata_lookup_put(lookup, "Backup-12345.json", other)
+        self.assertIs(app.find_metadata_for_session("tmp.session", lookup, "ALPHA-12345.SESSION"), exact)
+        self.assertIs(app.find_metadata_for_session("tmp.session", lookup, "Backup-12345.session"), other)
+
     async def test_checks_are_limited_to_ten_and_duplicates_keep_upload_order(self):
         active = 0
         peak = 0

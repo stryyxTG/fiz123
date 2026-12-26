@@ -227,6 +227,26 @@ def patched_upload_cleanup(source, current_app):
     return result
 
 
+def patched_metadata_lookup(source, current_app):
+    names = {'metadata_lookup_put', 'find_metadata_for_session'}
+    current = {node.name: node for node in ast.parse(current_app).body
+               if isinstance(node, ast.FunctionDef) and node.name in names}
+    existing = [node for node in ast.parse(source).body
+                if isinstance(node, ast.FunctionDef) and node.name in names]
+    if {node.name for node in existing} != names:
+        raise ValueError('Unsupported ZIP metadata lookup')
+    lines = source.splitlines(keepends=True)
+    current_lines = current_app.splitlines(keepends=True)
+    for node in reversed(existing):
+        updated = current[node.name]
+        if ast.dump(node.args) != ast.dump(updated.args):
+            raise ValueError(f'Unsupported signature for {node.name}')
+        lines[node.lineno - 1:node.end_lineno] = current_lines[updated.lineno - 1:updated.end_lineno]
+    result = ''.join(lines)
+    compile(result, 'app.py', 'exec')
+    return result
+
+
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('shops',nargs='+'); parser.add_argument('--check',action='store_true')
     args=parser.parse_args()
@@ -249,6 +269,7 @@ def main():
         plans.append((target,result))
         app=target.with_name('app.py')
         app_source = patched_app(app.read_text(encoding='utf-8-sig'))
+        app_source = patched_metadata_lookup(app_source, current_app)
         plans.append((app, patched_proxy(patched_upload_cleanup(app_source, current_app), 'app')))
         for path,kind in ((target.with_name('proxy_utils.py'),'utils'),(target.parent/'resell'/'refresher.py','refresher')):
             plans.append((path,patched_proxy(path.read_text(encoding='utf-8-sig'),kind)))
